@@ -1,6 +1,7 @@
 import sqlite3
 import json
 import urllib.request
+import urllib.error
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 import hmac
@@ -22,13 +23,13 @@ def cloud_ready():
 
 def query(sql, args=()):
     if cloud_ready():
-        url = os.environ["TURSO_DATABASE_URL"].replace("libsql://", "https://", 1)
+        url = os.environ["TURSO_DATABASE_URL"].strip().replace("libsql://", "https://", 1)
         parsed = urlsplit(url)
         if parsed.scheme != "https" or not parsed.hostname or not parsed.hostname.endswith(".turso.io"):
             raise ValueError("Invalid Turso endpoint")
         values = [{"type":"null"} if x is None else {"type":"integer","value":str(x)} if isinstance(x,int) else {"type":"text","value":str(x)} for x in args]
         payload = {"requests":[{"type":"execute","stmt":{"sql":sql,"args":values}},{"type":"close"}]}
-        req = urllib.request.Request(url.rstrip("/")+"/v2/pipeline", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["TURSO_AUTH_TOKEN"]})
+        req = urllib.request.Request(url.rstrip("/")+"/v2/pipeline", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["TURSO_AUTH_TOKEN"].strip()})
         with urllib.request.urlopen(req, timeout=15) as response:
             result = json.load(response)["results"][0]
         if result["type"] != "ok":
@@ -72,11 +73,25 @@ def protect_routes():
             abort(403)
     else:
         auth = request.authorization
-        if len(secret)<8 or not auth or not hmac.compare_digest(auth.username or "", "admin") or not hmac.compare_digest(auth.password or "",secret):
+        if len(secret)<8 or not auth or not hmac.compare_digest((auth.username or "").encode("utf-8"), b"admin") or not hmac.compare_digest((auth.password or "").encode("utf-8"),secret.encode("utf-8")):
             return Response("Authentication required",401,{"WWW-Authenticate":'Basic realm="ZIGTech"'})
     if not _initialized:
-        init_db()
-        _initialized = True
+        try:
+            init_db()
+            _initialized = True
+        except urllib.error.HTTPError as exc:
+            app.logger.error("Turso initialization HTTP status: %s", exc.code)
+            hint = "Check database URL and database auth token." if exc.code in (401, 403, 404) else "Database service returned an HTTP error."
+            return Response("Database setup failed (HTTP %s). %s" % (exc.code, hint), 503, mimetype="text/plain")
+        except ValueError:
+            app.logger.error("Turso initialization: invalid endpoint or response")
+            return Response("Database setup failed: check TURSO_DATABASE_URL and database response.", 503, mimetype="text/plain")
+        except (urllib.error.URLError, TimeoutError):
+            app.logger.error("Turso initialization: network connection failed")
+            return Response("Database setup failed: connection unavailable.", 503, mimetype="text/plain")
+        except Exception as exc:
+            app.logger.error("Turso initialization failed: %s", type(exc).__name__)
+            return Response("Database setup failed: schema or database response error. Check runtime logs.", 503, mimetype="text/plain")
 
 @app.after_request
 def no_cache(response):

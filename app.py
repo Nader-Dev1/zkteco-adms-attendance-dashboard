@@ -72,7 +72,7 @@ def protect_routes():
             abort(403)
     else:
         auth = request.authorization
-        if len(secret)<16 or not auth or not hmac.compare_digest(auth.username or "", "admin") or not hmac.compare_digest(auth.password or "",secret):
+        if len(secret)<8 or not auth or not hmac.compare_digest(auth.username or "", "admin") or not hmac.compare_digest(auth.password or "",secret):
             return Response("Authentication required",401,{"WWW-Authenticate":'Basic realm="ZIGTech"'})
     if not _initialized:
         init_db()

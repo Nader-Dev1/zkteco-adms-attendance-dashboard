@@ -379,6 +379,127 @@ def enhanced_export():
     for r in report_rows(day): w.writerow([csv_safe(r[k]) for k in keys])
     return Response(out.getvalue(),mimetype="text/csv",headers={"Content-Disposition":'attachment; filename="zigtech-daily.csv"'})
 
+
+@app.get("/reports/monthly.xlsx")
+def monthly_xlsx():
+    from io import BytesIO
+    from datetime import timedelta
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Border, Side, Alignment
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.pagebreak import Break
+    from flask import send_file
+    month=request.args.get("month",today_sa().strftime("%Y-%m"))
+    branch=request.args.get("branch","").strip()
+    lang=request.args.get("lang","ar")
+    ar=lang!="en"
+    try:
+        first=date.fromisoformat(month+"-01")
+        count=calendar.monthrange(first.year,first.month)[1]
+        days=[first+timedelta(days=i) for i in range(count)]
+        end=days[-1]+timedelta(days=1)
+    except (ValueError,OverflowError):
+        abort(400)
+    if not branch or not query("SELECT 1 FROM zig_branches WHERE name=?",(branch,)):
+        return Response("Select a valid branch first.",400)
+    employees=query("SELECT s.pin,s.name,s.department FROM staff s JOIN zig_assignments a ON a.pin=s.pin WHERE a.branch=? ORDER BY s.pin",(branch,))
+    # Scope both staff and source device to the selected branch.
+    logs=query("""SELECT p.pin,substr(p.ts,1,10),MIN(p.ts),MAX(p.ts) FROM punches p
+       JOIN zig_devices d ON p.sn=d.sn JOIN zig_assignments a ON a.pin=p.pin
+       WHERE d.branch=? AND a.branch=? AND p.ts>=? AND p.ts<? GROUP BY p.pin,substr(p.ts,1,10)""",
+       (branch,branch,first.isoformat(),end.isoformat()))
+    lookup={(p,d):(a,b) for p,d,a,b in logs}
+    leaves=query("SELECT l.pin,l.starts,l.ends FROM zig_leaves l JOIN zig_assignments a ON a.pin=l.pin WHERE a.branch=? AND l.starts<? AND l.ends>=?",(branch,end.isoformat(),first.isoformat()))
+    leave_map={}
+    for pin,a,b in leaves:
+        leave_map.setdefault(pin,[]).append((a,b))
+    wb=Workbook()
+    ws=wb.active
+    ws.title="Attendance"
+    ws.sheet_view.rightToLeft=ar
+    ws.sheet_view.showGridLines=False
+    navy="09233E";orange="F26022";line="D7E0E8";light="EAF0F5"
+    last=4+count*3
+    def literal(cell,v):
+        cell.value=str(v)
+        cell.data_type="s"
+    def paint(cell,fill=None,bold=False,white=False,edge=False):
+        cell.font=Font(name="Arial",size=10,bold=bold,color="FFFFFF" if white else navy)
+        cell.alignment=Alignment(horizontal="center",vertical="center",wrap_text=True)
+        if fill: cell.fill=PatternFill("solid",fgColor=fill)
+        s=Side(style="thin",color=line)
+        cell.border=Border(left=s,right=Side(style="medium",color="8D9BA8") if edge else s,top=s,bottom=s)
+    ws.merge_cells(start_row=1,start_column=1,end_row=1,end_column=min(12,last))
+    literal(ws.cell(1,1),("كشف الحضور والانصراف الشهري" if ar else "Monthly Attendance Report"))
+    ws.cell(1,1).font=Font(name="Arial",size=20,bold=True,color=navy)
+    ws.merge_cells("A2:L2")
+    literal(ws["A2"],branch+" | "+month)
+    ws["A2"].font=Font(name="Arial",size=13,bold=True,color=navy)
+    ws.row_dimensions[1].height=32
+    ws.row_dimensions[2].height=25
+    for j in range(1,last+1): ws.cell(3,j).fill=PatternFill("solid",fgColor=orange)
+    ws.row_dimensions[3].height=4
+    for j,h in enumerate((["الرقم","الموظف","القسم"] if ar else ["ID","Employee","Department"]),1):
+        ws.merge_cells(start_row=4,start_column=j,end_row=5,end_column=j)
+        literal(ws.cell(4,j),h);paint(ws.cell(4,j),navy,True,True)
+    weekdays=["الاثنين","الثلاثاء","الأربعاء","الخميس","الجمعة","السبت","الأحد"]
+    for i,day in enumerate(days):
+        col=4+i*3
+        ws.merge_cells(start_row=4,start_column=col,end_row=4,end_column=col+2)
+        literal(ws.cell(4,col),day.strftime("%d/%m")+" "+(weekdays[day.weekday()] if ar else day.strftime("%a")))
+        paint(ws.cell(4,col),navy,True,True,True)
+        for k,h in enumerate(["دخول","خروج","المدة"] if ar else ["IN","OUT","TOTAL"]):
+            literal(ws.cell(5,col+k),h);paint(ws.cell(5,col+k),light,True,False,k==2)
+    ws.merge_cells(start_row=4,start_column=last,end_row=5,end_column=last)
+    literal(ws.cell(4,last),"إجمالي الشهر" if ar else "Monthly total");paint(ws.cell(4,last),navy,True,True)
+    for r,(pin,name,dept) in enumerate(employees,6):
+        for j,v in enumerate((pin,name,dept),1):
+            literal(ws.cell(r,j),v);paint(ws.cell(r,j),"F7F9FB" if r%2==0 else "FFFFFF")
+        total_refs=[]
+        for i,day in enumerate(days):
+            col=4+i*3
+            a,b=lookup.get((pin,day.isoformat()),(None,None))
+            for k in range(3): paint(ws.cell(r,col+k),light if k==2 else ("F7F9FB" if r%2==0 else "FFFFFF"),k==2,False,k==2)
+            x,y,z=(ws.cell(r,col+k) for k in range(3))
+            if a:
+                x.value=datetime.strptime(a,"%Y-%m-%d %H:%M:%S").time();x.number_format="hh:mm"
+            if b and b!=a:
+                y.value=datetime.strptime(b,"%Y-%m-%d %H:%M:%S").time();y.number_format="hh:mm"
+                z.value="="+y.coordinate+"-"+x.coordinate
+                z.number_format="[h]:mm"
+                total_refs.append(z.coordinate)
+            elif a:
+                literal(z,"ناقص" if ar else "Missing");z.fill=PatternFill("solid",fgColor="FFF0DB")
+            elif any(start<=day.isoformat()<=stop for start,stop in leave_map.get(pin,[])):
+                literal(z,"إجازة" if ar else "Leave")
+            elif day>=today_sa():
+                literal(z,"—")
+            else:
+                literal(z,"لا بصمة" if ar else "No punch")
+        total=ws.cell(r,last);total.value="=SUM("+",".join(total_refs)+")" if total_refs else 0;total.number_format="[h]:mm";paint(total,light,True)
+        ws.row_dimensions[r].height=25
+    footer=6+len(employees)
+    ws.merge_cells(start_row=footer,start_column=1,end_row=footer,end_column=3)
+    literal(ws.cell(footer,1),"إجمالي الفرع" if ar else "Branch total");paint(ws.cell(footer,1),navy,True,True)
+    for j in [6+i*3 for i in range(count)]+[last]:
+        cell=ws.cell(footer,j)
+        cell.value="=SUM("+get_column_letter(j)+"6:"+get_column_letter(j)+str(footer-1)+")" if employees else 0
+        cell.number_format="[h]:mm";paint(cell,navy,True,True)
+    for j in range(1,last+1): ws.column_dimensions[get_column_letter(j)].width=12 if j>=4 else (26 if j==2 else 16)
+    ws.column_dimensions[get_column_letter(last)].width=18
+    ws.freeze_panes="D6"
+    ws.print_title_rows="1:5"
+    ws.print_title_cols="A:C"
+    ws.sheet_properties.pageSetUpPr.fitToPage=True
+    ws.page_setup.orientation="landscape"
+    ws.page_setup.paperSize=ws.PAPERSIZE_A3
+    ws.page_setup.fitToWidth=0
+    ws.page_setup.fitToHeight=0
+    ws.print_area=f"A1:{get_column_letter(last)}{footer}"
+    ws.oddFooter.center.text="ZIGTech | &P / &N"
+    out=BytesIO();wb.save(out);out.seek(0)
+    return send_file(out,as_attachment=True,download_name="attendance-"+month+".xlsx",mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
 @app.route("/")
 def dashboard():
     page=request.args.get("page","dashboard")
@@ -396,6 +517,8 @@ def dashboard():
             devices_count=query("SELECT COUNT(*) FROM zig_devices")[0][0]
             body=render_template_string('<div class="cards">{% for title,n in cards %}<div class="kpi"><small>{{title}}</small><strong>{{n}}</strong></div>{% endfor %}</div>',cards=[("الموظفون",len(report)),("الحضور",sum(r["status"]=="Present" for r in report)),("الغياب",sum(r["status"]=="Absent" for r in report)),("الأجهزة المسجلة",devices_count)])
         body+=panel(render_template_string("""<form method="get" class="fields"><input type="hidden" name="page" value="{{page}}"><label>تاريخ التقرير<input type="date" name="date" value="{{day}}"></label><label>الفرع<select name="branch"><option value="">جميع الفروع</option>{% for b in branches %}<option value="{{b}}" {% if b==branch_filter %}selected{% endif %}>{{b}}</option>{% endfor %}</select></label><button>عرض</button><a class="btn secondary" href="/reports/export?date={{day}}">تصدير يومي CSV</a><a class="btn outline" href="/api/export_month?month={{day[:7]}}">تصدير شهري CSV</a></form>""",page=page,day=day,branches=branches,branch_filter=branch_filter))
+        if page=="reports":
+            body+=panel(render_template_string("""<h2>التقرير الشهري المجمع / Monthly report</h2><form class="fields" method="get" action="/reports/monthly.xlsx"><label>الفرع<select required name="branch"><option value="">اختر الفرع</option>{% for b in branches %}<option value="{{b}}" {% if b==branch_filter %}selected{% endif %}>{{b}}</option>{% endfor %}</select></label><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><label>لغة التقرير<select name="lang"><option value="ar">العربية</option><option value="en">English</option></select></label><button>تصدير Excel (.xlsx)</button></form><small>يتم احتساب المدة بين أول وآخر بصمة من أجهزة الفرع. لا يتم افتراض الغياب في أيام الراحة غير المحددة.</small>""",branches=branches,branch_filter=branch_filter,day=day))
         headers=["الرقم","الموظف","القسم","الفرع","الشيفت","أول بصمة","آخر بصمة","المدة","تأخير (دقيقة)","الحالة"]
         keys=["pin","name","dept","branch","shift","time_in","time_out","hours","late","status"]
         rows=[[r[k] for k in keys] for r in report]

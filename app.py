@@ -231,7 +231,7 @@ def csrf():
 
 STYLE = """
 :root{--navy:#09233e;--ink:#13253b;--orange:#f26022;--muted:#64748b;--line:#e3e8ee;--bg:#f7f9fb}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 'IBM Plex Sans Arabic',Tahoma,Arial,sans-serif}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 'Cairo',Tahoma,Arial,sans-serif}
 a{text-decoration:none;color:inherit}button,input,select{font:inherit}button{cursor:pointer}
 .layout{display:grid;grid-template-columns:245px minmax(0,1fr);min-height:100vh}
 aside{background:var(--navy);color:white;padding:24px 18px}aside a{display:block;padding:11px 14px;border-radius:8px;margin:5px 0;color:#dce7f2}aside a:hover,aside a.active{background:#ffffff18;color:white;border-inline-start:3px solid var(--orange)}
@@ -245,14 +245,20 @@ form.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr)
 .login{max-width:430px;margin:7vh auto;padding:32px;background:white;border:1px solid var(--line);border-radius:18px}.login label{margin-top:16px}.login button{width:100%;margin-top:22px}
 @media(max-width:850px){.layout{grid-template-columns:1fr}aside{padding:12px}aside nav{display:flex;overflow:auto;gap:5px}aside nav a{white-space:nowrap}main{padding:14px}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.login{margin:24px 14px}}
 """
-SHELL = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ZIGTech Time Attends</title><style>{{style}}</style></head><body>
-{% if logged %}<div class="layout"><aside><div class="brand"><b>ZIG</b>TECH</div><small>TIME ATTENDS / ADMS</small><nav>
+STYLE += """
+html{min-width:0}body{font-style:normal;line-height:1.7;font-weight:500}body,main,.panel,.cards,.layout{min-width:0} .layout{grid-template-columns:236px minmax(0,1fr)} aside{position:sticky;top:0;height:100dvh;overflow:auto} aside a{font-size:14px;font-weight:600;line-height:1.6;border-inline-start:3px solid transparent} .brand{letter-spacing:0;line-height:1.35} main{padding:32px;max-width:1700px;width:100%;margin:auto;align-self:start} header{margin-bottom:24px} h1{font-size:25px;font-weight:800;overflow-wrap:anywhere} .panel{overflow:hidden;padding:22px;border-radius:10px;box-shadow:0 2px 5px #09233e06} .cards{gap:16px}.kpi{border-top:1px solid var(--line);border-inline-start:3px solid var(--orange);padding:20px}.kpi strong{font-variant-numeric:tabular-nums;line-height:1.4}.kpi small{font-size:13px}.fields{grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr))!important} .fields label{min-width:0;overflow-wrap:anywhere} input,select{display:block;margin-top:5px;min-height:44px;font-style:normal} input:focus,select:focus,button:focus-visible,a:focus-visible{outline:2px solid #f26022;outline-offset:2px} button,.btn{min-height:44px;text-align:center;font-size:13px;display:inline-flex;align-items:center;justify-content:center;white-space:normal} .table{max-width:100%;overscroll-behavior-inline:contain} th,td{font-size:13px;line-height:1.6;white-space:nowrap} th{background:#edf2f7;color:#09233e;font-weight:700} tbody tr:nth-child(even){background:#fafbfd} .table tbody tr:hover td{background:#eef4f8} .login-wrap{min-height:100dvh;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.login-side{background:#09233e;color:white;padding:clamp(28px,6vw,90px);display:flex;flex-direction:column;justify-content:center;gap:16px}.login-side h1{font-size:clamp(28px,4vw,48px)}.login-side p{color:#b8ccdc;max-width:470px}.login{width:min(100% - 32px,440px);margin:auto;padding:34px;box-shadow:0 8px 30px #09233e0a}.login .brand{margin-bottom:10px}.login button{display:flex}.foot{overflow-wrap:anywhere}.mobile-nav{display:none}
+@media(max-width:850px){.layout{grid-template-columns:minmax(0,1fr)} aside{position:static;height:auto;overflow:visible;padding:14px} aside nav{display:none;flex-direction:column;max-height:60vh;overflow:auto;margin-top:10px} aside details[open] nav{display:flex} .mobile-nav{display:block;cursor:pointer;color:white;font-size:14px;padding:8px 0}main{padding:16px}.panel{padding:14px}.cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.kpi{padding:14px}.kpi strong{font-size:25px}.login-wrap{grid-template-columns:minmax(0,1fr)}.login-side{padding:24px;min-height:180px}.login-side h1{font-size:24px}.login{margin:24px auto}.fields{grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr))!important}}
+@media(min-width:851px){aside details>summary{display:none}aside details>nav{display:block!important}}
+@media(max-width:420px){main{padding:12px}.panel{padding:10px}.fields{grid-template-columns:minmax(0,1fr)!important}header h1{font-size:20px}.login{padding:22px}.kpi small{font-size:11px}}
+"""
+SHELL = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ZIGTech Time Attends</title><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&display=swap" rel="stylesheet"><style>{{style|safe}}</style></head><body>
+{% if logged %}<div class="layout"><aside><div class="brand"><b>ZIG</b>TECH</div><small>TIME ATTENDS / ADMS</small><details open><summary class="mobile-nav">القائمة الرئيسية / Menu</summary><nav>
 {% for key,title in nav %}<a class="{{'active' if page==key else ''}}" href="/?page={{key}}">{{title}}</a>{% endfor %}
-</nav></aside><main><header><div><small>ZIGTech / {{title}}</small><h1>{{title}}</h1></div><form method="post" action="/logout"><input type="hidden" name="csrf" value="{{token}}"><button class="secondary">تسجيل الخروج</button></form></header>
+</nav></details></aside><main><header><div><small>ZIGTech / {{title}}</small><h1>{{title}}</h1></div><form method="post" action="/logout"><input type="hidden" name="csrf" value="{{token}}"><button class="secondary">تسجيل الخروج</button></form></header>
 {% for message in get_flashed_messages() %}<div class="notice">{{message}}</div>{% endfor %}
 {{body|safe}}<div class="foot">Developed by naderelsayed · ZIGTech · Based on ZKTeco ADMS Attendance Dashboard (MIT)</div></main></div>
-{% else %}<div class="login"><div class="brand"><b>ZIG</b>TECH</div><small>TIME ATTENDS</small><h1>تسجيل الدخول</h1><p>نظام إدارة الحضور والانصراف</p>{% for message in get_flashed_messages() %}<div class="notice">{{message}}</div>{% endfor %}
-<form method="post"><input type="hidden" name="csrf" value="{{token}}"><label>اسم المستخدم<input name="username" autocomplete="username" required></label><label>كلمة المرور<input name="password" type="password" autocomplete="current-password" required></label><button>دخول النظام</button></form><div class="foot">Developed by naderelsayed</div></div>{% endif %}</body></html>"""
+{% else %}<div class="login-wrap"><section class="login-side"><div class="brand"><b>ZIG</b>TECH · YAQOUB</div><h1>إدارة الحضور والانصراف</h1><p>منصة موحدة لإدارة الموظفين والفروع وأجهزة البصمة.</p><p dir="ltr">Workforce management · ADMS cloud</p></section><div class="login"><div class="brand"><b>ZIG</b>TECH</div><small>TIME ATTENDS</small><h1>تسجيل الدخول</h1><p>نظام إدارة الحضور والانصراف</p>{% for message in get_flashed_messages() %}<div class="notice">{{message}}</div>{% endfor %}
+<form method="post"><input type="hidden" name="csrf" value="{{token}}"><label>اسم المستخدم<input name="username" autocomplete="username" required></label><label>كلمة المرور<input name="password" type="password" autocomplete="current-password" required></label><button>دخول النظام</button></form><div class="foot">Developed by naderelsayed</div></div></div>{% endif %}</body></html>"""
 NAV=[("dashboard","لوحة التحكم"),("employees","الموظفون"),("branches","الفروع"),("shifts","الدوام والشيفتات"),("leaves","الإجازات"),("devices","أجهزة البصمة"),("reports","التقارير"),("settings","الإعدادات")]
 def shell(page,body="",logged=True):
     return render_template_string(SHELL,style=STYLE,logged=logged,nav=NAV,page=page,title=dict(NAV).get(page,""),body=body,token=csrf())
@@ -306,6 +312,8 @@ def report_rows(day):
         if a!="--:--" and b!="--:--":
             secs=(datetime.strptime(b,"%H:%M:%S")-datetime.strptime(a,"%H:%M:%S")).total_seconds()
             r["hours"]="%d:%02d"%(secs//3600,(secs%3600)//60)
+        if a!="--:--" and b=="--:--":
+            r["status"]="Missing punch"
         if r["pin"] in leaves and r["status"]=="Absent":
             r["status"]="Leave"
         if a!="--:--" and r["shift"] in shifts:
@@ -382,11 +390,12 @@ def dashboard():
     shifts=[r[0] for r in query("SELECT name FROM zig_shifts ORDER BY name")]
     fields=[];headers=[];rows=[];body=""
     if page in ("dashboard","reports"):
-        report=report_rows(day)
+        branch_filter=request.args.get("branch","")
+        report=[r for r in report_rows(day) if not branch_filter or r["branch"]==branch_filter]
         if page=="dashboard":
             devices_count=query("SELECT COUNT(*) FROM zig_devices")[0][0]
             body=render_template_string('<div class="cards">{% for title,n in cards %}<div class="kpi"><small>{{title}}</small><strong>{{n}}</strong></div>{% endfor %}</div>',cards=[("الموظفون",len(report)),("الحضور",sum(r["status"]=="Present" for r in report)),("الغياب",sum(r["status"]=="Absent" for r in report)),("الأجهزة المسجلة",devices_count)])
-        body+=panel(render_template_string("""<form method="get" class="fields"><input type="hidden" name="page" value="{{page}}"><label>تاريخ التقرير<input type="date" name="date" value="{{day}}"></label><button>عرض</button><a class="btn secondary" href="/reports/export?date={{day}}">تصدير يومي CSV</a><a class="btn outline" href="/api/export_month?month={{day[:7]}}">تصدير شهري CSV</a></form>""",page=page,day=day))
+        body+=panel(render_template_string("""<form method="get" class="fields"><input type="hidden" name="page" value="{{page}}"><label>تاريخ التقرير<input type="date" name="date" value="{{day}}"></label><label>الفرع<select name="branch"><option value="">جميع الفروع</option>{% for b in branches %}<option value="{{b}}" {% if b==branch_filter %}selected{% endif %}>{{b}}</option>{% endfor %}</select></label><button>عرض</button><a class="btn secondary" href="/reports/export?date={{day}}">تصدير يومي CSV</a><a class="btn outline" href="/api/export_month?month={{day[:7]}}">تصدير شهري CSV</a></form>""",page=page,day=day,branches=branches,branch_filter=branch_filter))
         headers=["الرقم","الموظف","القسم","الفرع","الشيفت","أول بصمة","آخر بصمة","المدة","تأخير (دقيقة)","الحالة"]
         keys=["pin","name","dept","branch","shift","time_in","time_out","hours","late","status"]
         rows=[[r[k] for k in keys] for r in report]
@@ -411,7 +420,7 @@ def dashboard():
     elif page=="settings":
         fields=[("current","الباسورد الحالي","password",[]),("new","الباسورد الجديد","password",[]),("confirm","تأكيد الباسورد","password",[])]
     if fields:
-        body+=panel(render_template_string(FIELDS,page=page,fields=fields,token=csrf()).replace("</select>","</select></label>"))
+        body+=panel(render_template_string(FIELDS,page=page,fields=fields,token=csrf()))
     if headers: body+=panel(table(headers,rows))
     return shell(page,body)
 

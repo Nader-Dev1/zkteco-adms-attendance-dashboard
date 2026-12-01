@@ -6,6 +6,8 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 import hmac
 import ipaddress
+import base64
+from io import BytesIO
 import hashlib
 import secrets
 import time
@@ -64,6 +66,7 @@ def init_db():
     query("CREATE INDEX IF NOT EXISTS punches_ts ON punches(ts,pin)")
     query("CREATE TABLE IF NOT EXISTS zig_branches (name TEXT PRIMARY KEY)")
     query("CREATE TABLE IF NOT EXISTS zig_companies (id TEXT PRIMARY KEY, name_ar TEXT NOT NULL, name_en TEXT NOT NULL)")
+    query("CREATE TABLE IF NOT EXISTS zig_company_logos (company_id TEXT PRIMARY KEY, png_base64 TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_branch_company (branch TEXT PRIMARY KEY, company_id TEXT NOT NULL, display_name TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_device_network (sn TEXT PRIMARY KEY, ip TEXT NOT NULL, port TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_shifts (name TEXT PRIMARY KEY, starts TEXT NOT NULL, ends TEXT NOT NULL)")
@@ -263,7 +266,7 @@ SHELL = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 {{body|safe}}<div class="foot">Developed by naderelsayed · ZIGTech · Based on ZKTeco ADMS Attendance Dashboard (MIT)</div></main></div>
 {% else %}<div class="login-wrap"><section class="login-side"><div class="brand"><b>ZIG</b>TECH · YAQOUB</div><h1>إدارة الحضور والانصراف</h1><p>منصة موحدة لإدارة الموظفين والفروع وأجهزة البصمة.</p><p dir="ltr">Workforce management · ADMS cloud</p></section><div class="login"><div class="brand"><b>ZIG</b>TECH</div><small>TIME ATTENDS</small><h1>تسجيل الدخول</h1><p>نظام إدارة الحضور والانصراف</p>{% for message in get_flashed_messages() %}<div class="notice">{{message}}</div>{% endfor %}
 <form method="post"><input type="hidden" name="csrf" value="{{token}}"><label>اسم المستخدم<input name="username" autocomplete="username" required></label><label>كلمة المرور<input name="password" type="password" autocomplete="current-password" required></label><button>دخول النظام</button></form><div class="foot">Developed by naderelsayed</div></div></div>{% endif %}</body></html>"""
-NAV=[("dashboard","لوحة التحكم"),("employees","الموظفون"),("companies","الشركات"),("branches","الفروع"),("shifts","الدوام والشيفتات"),("leaves","الإجازات"),("devices","أجهزة البصمة"),("reports","التقارير"),("settings","الإعدادات")]
+NAV=[("dashboard","لوحة التحكم"),("employees","الموظفون"),("companies","الشركات"),("branches","الفروع"),("shifts","الدوام والشيفتات"),("leaves","الإجازات"),("devices","أجهزة البصمة"),("transactions","سجلات البصمة"),("reports","التقارير"),("settings","الإعدادات")]
 def shell(page,body="",logged=True):
     return render_template_string(SHELL,style=STYLE,logged=logged,nav=NAV,page=page,title=dict(NAV).get(page,""),body=body,token=csrf())
 
@@ -325,8 +328,8 @@ def report_rows(day):
             r["late"]=str(max(0,int((datetime.strptime(a,"%H:%M:%S")-datetime.strptime(start,"%H:%M")).total_seconds()//60)))
     return rows
 
-FIELDS = """<form method="post" action="/manage/{{page}}" class="fields"><input type="hidden" name="csrf" value="{{token}}">
-{% for name,label,typ,choices in fields %}<label>{{label}}{% if typ=='select' %}<select name="{{name}}"><option value="">—</option>{% for option in choices %}<option value="{{option}}">{{option}}</option>{% endfor %}</select>{% else %}<input name="{{name}}" type="{{typ}}" {% if name not in ['department','ip','port'] %}required{% endif %}></label>{% endif %}{% endfor %}<button>حفظ / تعديل</button></form>"""
+FIELDS = """<form method="post" action="/manage/{{page}}" enctype="multipart/form-data" class="fields"><input type="hidden" name="csrf" value="{{token}}">
+{% for name,label,typ,choices in fields %}<label>{{label}}{% if typ=='select' %}<select name="{{name}}"><option value="">—</option>{% for option in choices %}<option value="{{option}}">{{option}}</option>{% endfor %}</select>{% elif typ=="file" %}<input name="{{name}}" type="file" accept="image/png,image/jpeg">{% else %}<input name="{{name}}" type="{{typ}}" {% if name not in ['department','ip','port'] %}required{% endif %}></label>{% endif %}{% endfor %}<button>حفظ / تعديل</button></form>"""
 TABLE = """<div class="table"><table><thead><tr>{% for h in headers %}<th>{{h}}</th>{% endfor %}</tr></thead><tbody>{% for row in rows %}<tr>{% for cell in row %}<td>{{cell}}</td>{% endfor %}</tr>{% else %}<tr><td colspan="{{headers|length}}">لا توجد بيانات حتى الآن</td></tr>{% endfor %}</tbody></table></div>"""
 def table(headers,rows):
     return render_template_string(TABLE,headers=headers,rows=rows)
@@ -338,7 +341,23 @@ def manage(page):
     try:
         if page=="companies":
             key,ar,en=value("id",64),value("name_ar"),value("name_en")
+            upload=request.files.get("logo")
+            png=None
+            if upload and upload.filename:
+                from PIL import Image, ImageOps
+                try:
+                    with Image.open(upload.stream) as im:
+                        if im.format not in ("PNG","JPEG") or im.width*im.height>4000000: raise ValueError("Invalid logo size or format")
+                        im=ImageOps.exif_transpose(im).convert("RGBA")
+                        im.thumbnail((400,240))
+                        buf=BytesIO();im.save(buf,format="PNG",optimize=True)
+                        png=base64.b64encode(buf.getvalue()).decode("ascii")
+                        if len(png)>300000: raise ValueError("Logo exceeds storage limit")
+                except Exception as exc:
+                    raise ValueError("استخدم شعار PNG أو JPG صغير الحجم") from exc
             query("INSERT INTO zig_companies(id,name_ar,name_en) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET name_ar=excluded.name_ar,name_en=excluded.name_en",(key,ar,en))
+            if png:
+                query("INSERT INTO zig_company_logos(company_id,png_base64) VALUES (?,?) ON CONFLICT(company_id) DO UPDATE SET png_base64=excluded.png_base64",(key,png))
         elif page=="branches":
             key,name,company=value("branch_key",120),value("name"),value("company",64)
             valid_choice("zig_companies","id",company)
@@ -457,6 +476,13 @@ def monthly_xlsx():
     ws["A2"].font=Font(name="Arial",size=13,bold=True,color=navy)
     ws.row_dimensions[1].height=32
     ws.row_dimensions[2].height=25
+    logo=query("SELECT l.png_base64 FROM zig_company_logos l JOIN zig_branch_company b ON b.company_id=l.company_id WHERE b.branch=?",(branch,))
+    if logo:
+        from openpyxl.drawing.image import Image as XLImage
+        im=XLImage(BytesIO(base64.b64decode(logo[0][0])))
+        scale=min(135/im.width,54/im.height,1)
+        im.width=int(im.width*scale);im.height=int(im.height*scale)
+        ws.add_image(im,"M1")
     for j in range(1,last+1): ws.cell(3,j).fill=PatternFill("solid",fgColor=orange)
     ws.row_dimensions[3].height=4
     for j,h in enumerate((["الرقم","الموظف","القسم"] if ar else ["ID","Employee","Department"]),1):
@@ -548,9 +574,9 @@ def dashboard():
         headers=["رقم الموظف","الاسم","القسم","الفرع","الشيفت"]
         rows=query("SELECT staff.pin,name,department,COALESCE(branch,''),COALESCE(shift,'') FROM staff LEFT JOIN zig_assignments ON staff.pin=zig_assignments.pin ORDER BY staff.pin")
     elif page=="companies":
-        fields=[("id","كود الشركة","text",[]),("name_ar","اسم الشركة بالعربية","text",[]),("name_en","Company name","text",[])]
-        headers=["الكود","الاسم بالعربية","English name"]
-        rows=query("SELECT id,name_ar,name_en FROM zig_companies ORDER BY id")
+        fields=[("id","كود الشركة","text",[]),("name_ar","اسم الشركة بالعربية","text",[]),("name_en","Company name","text",[]),("logo","شعار الشركة (اختياري)","file",[])]
+        headers=["الكود","الاسم بالعربية","English name","Logo"]
+        rows=query("SELECT c.id,c.name_ar,c.name_en,CASE WHEN l.company_id IS NULL THEN '—' ELSE '✓' END FROM zig_companies c LEFT JOIN zig_company_logos l ON c.id=l.company_id ORDER BY c.id")
     elif page=="branches":
         fields=[("branch_key","كود الفرع (فريد)","text",[]),("name","اسم الفرع","text",[]),("company","كود الشركة","select",[r[0] for r in query("SELECT id FROM zig_companies ORDER BY id")])]
         headers=["كود الفرع","الفرع","الشركة"]
@@ -566,6 +592,11 @@ def dashboard():
         headers=["السيريال","الاسم","الفرع","IP Address","Port","آخر اتصال (الرياض)"]
         rows=query("SELECT zig_devices.sn,name,branch,COALESCE(last_seen,'لم يتصل') FROM zig_devices LEFT JOIN terminals ON zig_devices.sn=terminals.sn")
         body=panel("ADMS: استخدم عنوان الاستضافة والمنفذ 443 إذا كان الجهاز يدعم HTTPS. التسجيل متاح بدون حد ترخيص برمجي؛ استقبال البيانات في وضع الاختبار فقط حتى اعتماد مصادقة الأجهزة.")
+    elif page=="transactions":
+        branch_filter=request.args.get("branch","")
+        body=panel(render_template_string("""<form method="get" class="fields"><input type="hidden" name="page" value="transactions"><label>التاريخ<input type="date" name="date" value="{{day}}"></label><label>الفرع<select name="branch"><option value="">جميع الفروع</option>{% for b in branches %}<option value="{{b}}" {% if b==branch_filter %}selected{% endif %}>{{b}}</option>{% endfor %}</select></label><button>عرض الحركات</button></form><small>أحدث 1000 حركة في التاريخ المحدد</small>""",day=day,branches=branches,branch_filter=branch_filter))
+        headers=["التوقيت","رقم الموظف","الموظف","الفرع","الجهاز","الحالة"]
+        rows=query("SELECT p.ts,p.pin,COALESCE(s.name,p.pin),COALESCE(d.branch,''),p.sn,p.status FROM punches p LEFT JOIN zig_devices d ON p.sn=d.sn LEFT JOIN staff s ON p.pin=s.pin WHERE p.ts>=? AND p.ts<? AND (?='' OR d.branch=?) ORDER BY p.ts DESC LIMIT 1000",(day+" 00:00:00",day+" 23:59:59~",branch_filter,branch_filter))
     elif page=="settings":
         fields=[("current","الباسورد الحالي","password",[]),("new","الباسورد الجديد","password",[]),("confirm","تأكيد الباسورد","password",[])]
     if fields:

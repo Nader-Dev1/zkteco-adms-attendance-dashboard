@@ -1,4 +1,8 @@
 import sqlite3
+import json
+import urllib.request
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 import hmac
 from flask import abort
 import csv
@@ -11,245 +15,159 @@ from datetime import datetime, date
 app = Flask(__name__)
 
 DB_PATH = os.getenv("DATABASE_PATH", "attendance.db")
+app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
 
-# --- DATABASE SETUP & INITIALIZATION ---
+def cloud_ready():
+    return bool(os.getenv("TURSO_DATABASE_URL") and os.getenv("TURSO_AUTH_TOKEN"))
+
+def query(sql, args=()):
+    if cloud_ready():
+        url = os.environ["TURSO_DATABASE_URL"].replace("libsql://", "https://", 1)
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname or not parsed.hostname.endswith(".turso.io"):
+            raise ValueError("Invalid Turso endpoint")
+        values = [{"type":"null"} if x is None else {"type":"integer","value":str(x)} if isinstance(x,int) else {"type":"text","value":str(x)} for x in args]
+        payload = {"requests":[{"type":"execute","stmt":{"sql":sql,"args":values}},{"type":"close"}]}
+        req = urllib.request.Request(url.rstrip("/")+"/v2/pipeline", data=json.dumps(payload).encode(), headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["TURSO_AUTH_TOKEN"]})
+        with urllib.request.urlopen(req, timeout=15) as response:
+            result = json.load(response)["results"][0]
+        if result["type"] != "ok":
+            raise RuntimeError("Database statement failed")
+        return [tuple(v.get("value") for v in row) for row in result["response"]["result"].get("rows",[])]
+    if os.getenv("VERCEL"):
+        raise RuntimeError("Cloud storage not configured")
+    with sqlite3.connect(DB_PATH) as conn:
+        return conn.execute(sql,args).fetchall()
+
+def today_sa():
+    return datetime.now(ZoneInfo("Asia/Riyadh")).date()
+
+# Original MIT project adapted for durable cloud storage.
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS attendance_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_pin TEXT NOT NULL,
-            timestamp DATETIME NOT NULL,
-            verify_type INTEGER,
-            device_sn TEXT,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        )
-    ''')
-    
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS employees (
-            pin TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            department TEXT DEFAULT 'General'
-        )
-    ''')
-    
-    conn.commit()
-    conn.close()
+    query("""CREATE TABLE IF NOT EXISTS punches (
+        sn TEXT NOT NULL, pin TEXT NOT NULL, ts TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT '', verify TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY(sn,pin,ts,status,verify))""")
+    query("""CREATE TABLE IF NOT EXISTS terminals (
+        sn TEXT PRIMARY KEY, last_seen TEXT NOT NULL)""")
+    query("""CREATE TABLE IF NOT EXISTS staff (
+        pin TEXT PRIMARY KEY, name TEXT NOT NULL, department TEXT NOT NULL DEFAULT '')""")
+    query("CREATE INDEX IF NOT EXISTS punches_ts ON punches(ts,pin)")
 
-# Cloud deployments must fail closed until persistent storage is configured.
-# The original SQLite implementation remains available for local development.
+_initialized = False
 @app.before_request
 def protect_routes():
-    if os.getenv("VERCEL"):
-        return Response("ZIGTech setup pending: persistent storage and authentication required.", status=503, mimetype="text/plain")
-    secret = os.getenv("ZIGTECH_ADMIN_PASSWORD")
+    global _initialized
+    if os.getenv("VERCEL") and not cloud_ready():
+        return Response("ZIGTech setup pending: configure Turso.",503)
+    secret = os.getenv("ZIGTECH_ADMIN_PASSWORD","")
     if request.path.startswith("/iclock/"):
-        allowed = {x.strip() for x in os.getenv("ZIGTECH_DEVICE_SERIALS", "").split(",") if x.strip()}
-        if request.args.get("SN", "") not in allowed:
+        allowed = {x.strip() for x in os.getenv("ZIGTECH_DEVICE_SERIALS","").split(",") if x.strip()}
+        if request.args.get("SN","") not in allowed:
+            abort(403)
+        # Real employee traffic remains disabled until hardware authentication is validated.
+        if os.getenv("ZIGTECH_DEVICE_TEST_MODE") != "1":
+            abort(503)
+        if os.getenv("VERCEL") and not request.is_secure and request.headers.get("X-Forwarded-Proto") != "https":
             abort(403)
     else:
         auth = request.authorization
-        if not secret or not auth or not hmac.compare_digest(auth.username or "", "admin") or not hmac.compare_digest(auth.password or "", secret):
-            return Response("Authentication required", 401, {"WWW-Authenticate": 'Basic realm="ZIGTech"'})
-
-@app.before_request
-def prepare_local_database():
-    if not os.getenv("VERCEL"):
+        if len(secret)<16 or not auth or not hmac.compare_digest(auth.username or "", "admin") or not hmac.compare_digest(auth.password or "",secret):
+            return Response("Authentication required",401,{"WWW-Authenticate":'Basic realm="ZIGTech"'})
+    if not _initialized:
         init_db()
+        _initialized = True
 
-def safe_extract_time(ts_str):
-    if not ts_str:
-        return "--:--"
-    parts = str(ts_str).strip().split()
-    if len(parts) >= 2:
-        return parts[1]
-    return parts[0]
+@app.after_request
+def no_cache(response):
+    response.headers["Cache-Control"]="no-store"
+    response.headers["X-Content-Type-Options"]="nosniff"
+    response.headers["X-Frame-Options"]="DENY"
+    return response
 
-# --- ADMS PUSH RECEIVER (ZKTeco Protocol Endpoint) ---
-@app.route('/iclock/cdata', methods=['GET', 'POST'])
+def heartbeat(sn):
+    query("INSERT INTO terminals(sn,last_seen) VALUES (?,?) ON CONFLICT(sn) DO UPDATE SET last_seen=excluded.last_seen WHERE terminals.last_seen < excluded.last_seen",
+          (sn,datetime.now(ZoneInfo("Asia/Riyadh")).strftime("%Y-%m-%d %H:%M")))
+
+@app.route("/iclock/cdata",methods=["GET","POST"])
 def receive_cdata():
-    """Receiver endpoint for ZKTeco ADMS terminals (Push Communication protocol)."""
-    sn = request.args.get('SN', 'ZKTeco_Device')
-    table = request.args.get('table', '')
-    if request.method == 'GET':
-        return "OK"
+    sn=request.args["SN"]
+    try:
+        heartbeat(sn)
+        if request.method=="GET":
+            return Response("OK",mimetype="text/plain")
+        if request.args.get("table")!="ATTLOG":
+            return Response("Unsupported table",400)
+        rows=[]
+        for line in request.get_data(as_text=True).splitlines():
+            if not line.strip(): continue
+            p=line.split("\t")
+            if len(p)<2 or not p[0].strip() or len(p[0])>64:
+                return Response("Invalid record",400)
+            ts=datetime.strptime(p[1].strip(),"%Y-%m-%d %H:%M:%S").strftime("%Y-%m-%d %H:%M:%S")
+            rows.append((sn,p[0].strip(),ts,p[2].strip()[:16] if len(p)>2 else "",p[3].strip()[:16] if len(p)>3 else ""))
+        for i in range(0,len(rows),50):
+            chunk=rows[i:i+50]
+            query("INSERT OR IGNORE INTO punches(sn,pin,ts,status,verify) VALUES "+",".join(["(?,?,?,?,?)"]*len(chunk)),tuple(v for row in chunk for v in row))
+        return Response("OK",mimetype="text/plain")
+    except ValueError:
+        return Response("Invalid timestamp",400)
+    except Exception:
+        return Response("Storage temporarily unavailable",503)
 
-    if table == 'ATTLOG':
-        try:
-            raw_data = request.get_data(as_text=True)
-            lines = raw_data.strip().split('\n')
-            conn = sqlite3.connect(DB_PATH)
-            cursor = conn.cursor()
-            for line in lines:
-                parts = line.strip().split('\t')
-                if len(parts) >= 2:
-                    user_pin = parts[0]
-                    timestamp_str = parts[1]
-                    verify_type = 0
-                    if len(parts) > 3:
-                        try:
-                            verify_type = int(parts[3])
-                        except ValueError:
-                            verify_type = 0
-                    cursor.execute('''
-                        INSERT INTO attendance_logs (user_pin, timestamp, verify_type, device_sn)
-                        VALUES (?, ?, ?, ?)
-                    ''', (user_pin, timestamp_str, verify_type, sn))
-            conn.commit()
-            conn.close()
-        except Exception as e:
-            print("Error processing ATTLOG:", e)
-    return "OK"
-
-@app.route('/iclock/getrequest', methods=['GET', 'POST'])
+@app.route("/iclock/getrequest",methods=["GET","POST"])
 def get_request():
-    """Device heartbeat check-in endpoint for ZKTeco terminals."""
-    return "OK"
+    heartbeat(request.args["SN"])
+    return Response("OK",mimetype="text/plain")
 
-# --- API FOR REPORTS & DATA RETRIEVAL ---
-@app.route('/api/report')
+@app.route("/api/devices")
+def devices():
+    return jsonify([{"serial":sn,"last_seen":seen} for sn,seen in query("SELECT sn,last_seen FROM terminals ORDER BY sn")])
+
+def records(day):
+    date.fromisoformat(day)
+    rows=query("""WITH daily AS (SELECT pin,MIN(ts) AS first,MAX(ts) AS last FROM punches WHERE ts>=? AND ts<? GROUP BY pin),
+    pins AS (SELECT pin FROM staff UNION SELECT pin FROM daily)
+    SELECT pins.pin,COALESCE(staff.name,pins.pin),COALESCE(staff.department,''),daily.first,daily.last
+    FROM pins LEFT JOIN staff ON staff.pin=pins.pin LEFT JOIN daily ON daily.pin=pins.pin ORDER BY pins.pin""",(day+" 00:00:00",day+" 23:59:59~"))
+    return [{"pin":p,"name":n,"dept":d,"time_in":a[11:] if a else "--:--","time_out":b[11:] if b and b!=a else "--:--","status":"Present" if a else "Absent"} for p,n,d,a,b in rows]
+
+@app.route("/api/report")
 def api_report():
-    try:
-        target_date = request.args.get('date', date.today().strftime('%Y-%m-%d'))
-        
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute("SELECT pin, name, department FROM employees ORDER BY CAST(pin AS INTEGER) ASC")
-        all_employees = cursor.fetchall()
-        
-        report_data = []
-        present_count = 0
-        
-        for emp in all_employees:
-            pin, name, dept = emp
-            cursor.execute('''
-                SELECT MIN(timestamp), MAX(timestamp) 
-                FROM attendance_logs 
-                WHERE user_pin = ? AND DATE(timestamp) = ?
-            ''', (pin, target_date))
-            scans = cursor.fetchone()
-            
-            min_ts = scans[0] if scans else None
-            max_ts = scans[1] if scans else None
-            
-            time_in = safe_extract_time(min_ts)
-            time_out = safe_extract_time(max_ts) if max_ts and min_ts != max_ts else "--:--"
-            
-            status = "Present" if time_in != "--:--" else "Absent"
-            if status == "Present":
-                present_count += 1
-                
-            report_data.append({
-                "pin": pin,
-                "name": name,
-                "dept": dept,
-                "time_in": time_in,
-                "time_out": time_out,
-                "status": status
-            })
-        conn.close()
-        
-        return jsonify({
-            "date": target_date,
-            "total_employees": len(all_employees),
-            "present": present_count,
-            "absent": len(all_employees) - present_count,
-            "records": report_data
-        })
-    except Exception as e:
-        print("Error in api_report:", e)
-        return jsonify({"error": str(e)}), 500
+    day=request.args.get("date",today_sa().isoformat())
+    try: rows=records(day)
+    except ValueError: abort(400)
+    present=sum(r["status"]=="Present" for r in rows)
+    return jsonify(date=day,total_employees=len(rows),present=present,absent=len(rows)-present,records=rows)
 
-# --- EXPORT TO EXCEL / CSV: SINGLE DAY ---
-@app.route('/api/export')
+def csv_safe(value):
+    value=str(value)
+    return "'"+value if value.lstrip().startswith(("=","+","-","@")) else value
+
+def export_days(days, filename):
+    si=StringIO()
+    si.write("\ufeff")
+    cw=csv.writer(si,delimiter=";")
+    cw.writerow(["Date","ID","Employee","Department","Clock In","Clock Out","Status"])
+    for day in days:
+        for r in records(day):
+            cw.writerow([csv_safe(v) for v in [day,r["pin"],r["name"],r["dept"],r["time_in"],r["time_out"],r["status"]]])
+    return Response(si.getvalue(),mimetype="text/csv",headers={"Content-Disposition":f'attachment; filename="{filename}"'})
+
+@app.route("/api/export")
 def api_export():
-    try:
-        target_date = request.args.get('date', date.today().strftime('%Y-%m-%d'))
-        
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute("SELECT pin, name, department FROM employees ORDER BY CAST(pin AS INTEGER) ASC")
-        all_employees = cursor.fetchall()
-        
-        si = StringIO()
-        si.write('\ufeff') # UTF-8 BOM for Excel compatibility
-        cw = csv.writer(si, delimiter=';')
-        cw.writerow(['ID', 'Employee Name', 'Department', 'Clock In', 'Clock Out', 'Status'])
-        
-        for emp in all_employees:
-            pin, name, dept = emp
-            cursor.execute('''
-                SELECT MIN(timestamp), MAX(timestamp) 
-                FROM attendance_logs 
-                WHERE user_pin = ? AND DATE(timestamp) = ?
-            ''', (pin, target_date))
-            scans = cursor.fetchone()
-            
-            min_ts = scans[0] if scans else None
-            max_ts = scans[1] if scans else None
-            
-            time_in = safe_extract_time(min_ts)
-            time_out = safe_extract_time(max_ts) if max_ts and min_ts != max_ts else "--:--"
-            status = "Present" if time_in != "--:--" else "Absent"
-            cw.writerow([pin, name, dept, time_in, time_out, status])
-            
-        conn.close()
-        
-        output = Response(si.getvalue(), mimetype='text/csv')
-        output.headers["Content-Disposition"] = f"attachment; filename=Attendance_Report_{target_date}.csv"
-        return output
-    except Exception as e:
-        print("Error in api_export:", e)
-        return str(e), 500
+    try: day=date.fromisoformat(request.args.get("date",today_sa().isoformat())).isoformat()
+    except ValueError: abort(400)
+    return export_days([day],f"attendance-{day}.csv")
 
-# --- EXPORT TO EXCEL / CSV: FULL MONTH ---
-@app.route('/api/export_month')
+@app.route("/api/export_month")
 def api_export_month():
     try:
-        target_month = request.args.get('month', date.today().strftime('%Y-%m'))
-        year, m = map(int, target_month.split('-'))
-        num_days = calendar.monthrange(year, m)[1]
-
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute("SELECT pin, name, department FROM employees ORDER BY CAST(pin AS INTEGER) ASC")
-        all_employees = cursor.fetchall()
-
-        si = StringIO()
-        si.write('\ufeff')
-        cw = csv.writer(si, delimiter=';')
-        cw.writerow(['Date', 'ID', 'Employee Name', 'Department', 'Clock In', 'Clock Out', 'Status'])
-
-        for day in range(1, num_days + 1):
-            day_str = f"{target_month}-{day:02d}"
-            for emp in all_employees:
-                pin, name, dept = emp
-                cursor.execute('''
-                    SELECT MIN(timestamp), MAX(timestamp) 
-                    FROM attendance_logs 
-                    WHERE user_pin = ? AND DATE(timestamp) = ?
-                ''', (pin, day_str))
-                scans = cursor.fetchone()
-
-                min_ts = scans[0] if scans else None
-                max_ts = scans[1] if scans else None
-
-                time_in = safe_extract_time(min_ts)
-                time_out = safe_extract_time(max_ts) if max_ts and min_ts != max_ts else "--:--"
-                status = "Present" if time_in != "--:--" else "Absent"
-                cw.writerow([day_str, pin, name, dept, time_in, time_out, status])
-
-        conn.close()
-
-        output = Response(si.getvalue(), mimetype='text/csv')
-        output.headers["Content-Disposition"] = f"attachment; filename=Attendance_Report_Month_{target_month}.csv"
-        return output
-    except Exception as e:
-        print("Error in api_export_month:", e)
-        return str(e), 500
+        month=request.args.get("month",today_sa().strftime("%Y-%m"))
+        first=date.fromisoformat(month+"-01")
+        days=[date(first.year,first.month,d).isoformat() for d in range(1,calendar.monthrange(first.year,first.month)[1]+1)]
+    except ValueError: abort(400)
+    return export_days(days,f"attendance-{first:%Y-%m}.csv")
 
 # --- DASHBOARD HTML TEMPLATE ---
 DASHBOARD_HTML = '''
@@ -365,6 +283,7 @@ DASHBOARD_HTML = '''
             const date = document.getElementById('date-picker').value;
             try {
                 const res = await fetch(`/api/report?date=${date}`);
+                if (!res.ok) throw new Error('Report unavailable');
                 const data = await res.json();
 
                 document.getElementById('kpi-total').innerText = data.total_employees || 0;
@@ -381,7 +300,8 @@ DASHBOARD_HTML = '''
 
                 data.records.forEach(emp => {
                     const isPresent = emp.status === "Present";
-                    const initials = getInitials(emp.name);
+                    const esc = v => String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+                    const initials = esc(getInitials(emp.name));
                     
                     const statusBadge = isPresent 
                         ? `<span class="inline-flex items-center gap-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200/60 px-3 py-1 rounded-full text-xs font-bold">
@@ -399,12 +319,12 @@ DASHBOARD_HTML = '''
                                         ${initials}
                                     </div>
                                     <div>
-                                        <p class="font-bold text-slate-900">${emp.name}</p>
-                                        <p class="text-[11px] font-mono text-slate-400">ID #${emp.pin}</p>
+                                        <p class="font-bold text-slate-900">${esc(emp.name)}</p>
+                                        <p class="text-[11px] font-mono text-slate-400">ID #${esc(emp.pin)}</p>
                                     </div>
                                 </div>
                             </td>
-                            <td class="py-4 px-4 font-medium text-slate-500 text-xs">${emp.dept}</td>
+                            <td class="py-4 px-4 font-medium text-slate-500 text-xs">${esc(emp.dept)}</td>
                             <td class="py-4 px-4 text-center font-mono ${emp.time_in !== '--:--' ? 'text-emerald-600 font-bold text-sm' : 'text-slate-300'}">${emp.time_in}</td>
                             <td class="py-4 px-4 text-center font-mono ${emp.time_out !== '--:--' ? 'text-amber-600 font-bold text-sm' : 'text-slate-300'}">${emp.time_out}</td>
                             <td class="py-4 px-6 text-right">${statusBadge}</td>

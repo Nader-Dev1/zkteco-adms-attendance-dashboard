@@ -5,6 +5,11 @@ import urllib.error
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 import hmac
+import hashlib
+import secrets
+import time
+from flask import session, redirect, url_for, flash
+from werkzeug.security import generate_password_hash, check_password_hash
 from flask import abort
 import csv
 import calendar
@@ -14,6 +19,8 @@ from flask import Flask, request, jsonify, render_template_string, Response
 from datetime import datetime, date
 
 app = Flask(__name__)
+app.secret_key = os.getenv("ZIGTECH_SESSION_SECRET") or hashlib.sha256(("zigtech-session:" + os.getenv("TURSO_AUTH_TOKEN", "") + ":" + os.getenv("ZIGTECH_ADMIN_PASSWORD", "")).encode()).hexdigest()
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SECURE=bool(os.getenv("VERCEL")), SESSION_COOKIE_SAMESITE="Lax", PERMANENT_SESSION_LIFETIME=28800)
 
 DB_PATH = os.getenv("DATABASE_PATH", "attendance.db")
 app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
@@ -54,6 +61,13 @@ def init_db():
     query("""CREATE TABLE IF NOT EXISTS staff (
         pin TEXT PRIMARY KEY, name TEXT NOT NULL, department TEXT NOT NULL DEFAULT '')""")
     query("CREATE INDEX IF NOT EXISTS punches_ts ON punches(ts,pin)")
+    query("CREATE TABLE IF NOT EXISTS zig_branches (name TEXT PRIMARY KEY)")
+    query("CREATE TABLE IF NOT EXISTS zig_shifts (name TEXT PRIMARY KEY, starts TEXT NOT NULL, ends TEXT NOT NULL)")
+    query("CREATE TABLE IF NOT EXISTS zig_assignments (pin TEXT PRIMARY KEY, branch TEXT NOT NULL DEFAULT '', shift TEXT NOT NULL DEFAULT '')")
+    query("CREATE TABLE IF NOT EXISTS zig_leaves (id TEXT PRIMARY KEY, pin TEXT NOT NULL, starts TEXT NOT NULL, ends TEXT NOT NULL, kind TEXT NOT NULL)")
+    query("CREATE TABLE IF NOT EXISTS zig_devices (sn TEXT PRIMARY KEY, name TEXT NOT NULL, branch TEXT NOT NULL)")
+    query("CREATE TABLE IF NOT EXISTS zig_admin (id INTEGER PRIMARY KEY, password_hash TEXT NOT NULL)")
+    query("CREATE TABLE IF NOT EXISTS zig_login_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
 
 _initialized = False
 @app.before_request
@@ -62,19 +76,23 @@ def protect_routes():
     if os.getenv("VERCEL") and not cloud_ready():
         return Response("ZIGTech setup pending: configure Turso.",503)
     secret = os.getenv("ZIGTECH_ADMIN_PASSWORD","")
-    if request.path.startswith("/iclock/"):
-        allowed = {x.strip() for x in os.getenv("ZIGTECH_DEVICE_SERIALS","").split(",") if x.strip()}
-        if request.args.get("SN","") not in allowed:
-            abort(403)
-        # Real employee traffic remains disabled until hardware authentication is validated.
+    device_request = request.path.startswith("/iclock/")
+    if device_request:
         if os.getenv("ZIGTECH_DEVICE_TEST_MODE") != "1":
             abort(503)
         if os.getenv("VERCEL") and not request.is_secure and request.headers.get("X-Forwarded-Proto") != "https":
             abort(403)
     else:
-        auth = request.authorization
-        if len(secret)<8 or not auth or not hmac.compare_digest((auth.username or "").encode("utf-8"), b"admin") or not hmac.compare_digest((auth.password or "").encode("utf-8"),secret.encode("utf-8")):
-            return Response("Authentication required",401,{"WWW-Authenticate":'Basic realm="ZIGTech"'})
+        if len(secret) < 8:
+            return Response("Configure ZIGTECH_ADMIN_PASSWORD (8+ characters).",503)
+        if request.path == "/login" and request.method == "GET":
+            return None
+        if request.path != "/login" and not session.get("admin"):
+            return redirect(url_for("login"))
+        if request.method == "POST" and not hmac.compare_digest(str(session.get("csrf","")),str(request.form.get("csrf",""))) :
+            abort(403)
+        if request.method == "POST" and not session.get("csrf"):
+            abort(403)
     if not _initialized:
         try:
             init_db()
@@ -92,6 +110,15 @@ def protect_routes():
         except Exception as exc:
             app.logger.error("Turso initialization failed: %s", type(exc).__name__)
             return Response("Database setup failed: schema or database response error. Check runtime logs.", 503, mimetype="text/plain")
+    if device_request:
+        allowed = {x.strip() for x in os.getenv("ZIGTECH_DEVICE_SERIALS","").split(",") if x.strip()}
+        allowed.update(x[0] for x in query("SELECT sn FROM zig_devices"))
+        if request.args.get("SN","") not in allowed:
+            abort(403)
+    elif request.path != "/login":
+        if session.get("version") != admin_version():
+            session.clear()
+            return redirect(url_for("login"))
 
 @app.after_request
 def no_cache(response):
@@ -184,201 +211,209 @@ def api_export_month():
     except ValueError: abort(400)
     return export_days(days,f"attendance-{first:%Y-%m}.csv")
 
-# --- DASHBOARD HTML TEMPLATE ---
-DASHBOARD_HTML = '''
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ZIGTech Time Attends | Attendance Dashboard</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <style>
-        body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f8fafc; }
-        .card-shadow { box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.05), 0 1px 2px -1px rgba(0, 0, 0, 0.05); }
-    </style>
-</head>
-<body class="text-slate-800 antialiased p-4 md:p-8">
 
-    <div class="max-w-7xl mx-auto space-y-6">
-        
-        <header class="bg-white p-6 rounded-2xl border border-slate-200/80 card-shadow flex flex-col lg:flex-row justify-between lg:items-center gap-6">
-            <div>
-                <div class="flex items-center gap-3">
-                    <div class="w-10 h-10 rounded-xl bg-slate-900 text-white font-extrabold flex items-center justify-center text-lg">Z</div>
-                    <div>
-                        <h1 class="text-xl font-bold text-slate-900 tracking-tight">ZIGTech Time Attends</h1>
-                        <p class="text-xs font-semibold text-slate-400">Smart Attendance · ADMS</p>
-                    </div>
-                </div>
-            </div>
-            
-            <div class="flex flex-wrap items-center gap-3">
-                <div class="flex items-center gap-2 bg-slate-50 p-1.5 rounded-xl border border-slate-200">
-                    <label class="text-xs font-bold text-slate-500 pl-2">Daily:</label>
-                    <input type="date" id="date-picker" class="border border-slate-200 rounded-lg p-1.5 text-xs font-bold bg-white text-slate-800 shadow-sm focus:outline-none" onchange="fetchReport()">
-                    <button onclick="exportCSV('day')" class="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold py-1.5 px-3 rounded-lg shadow-sm transition">
-                        📥 Daily Excel
-                    </button>
-                </div>
+# ZIGTech administration UI. Additive schema; existing raw punches are retained.
+def admin_hash():
+    rows=query("SELECT password_hash FROM zig_admin WHERE id=1")
+    if not rows:
+        query("INSERT OR IGNORE INTO zig_admin(id,password_hash) VALUES (1,?)",
+              (generate_password_hash(os.environ["ZIGTECH_ADMIN_PASSWORD"]),))
+        rows=query("SELECT password_hash FROM zig_admin WHERE id=1")
+    return rows[0][0]
 
-                <div class="flex items-center gap-2 bg-slate-50 p-1.5 rounded-xl border border-slate-200">
-                    <label class="text-xs font-bold text-slate-500 pl-2">Monthly:</label>
-                    <input type="month" id="month-picker" class="border border-slate-200 rounded-lg p-1.5 text-xs font-bold bg-white text-slate-800 shadow-sm focus:outline-none">
-                    <button onclick="exportCSV('month')" class="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold py-1.5 px-3 rounded-lg shadow-sm transition">
-                        📊 Full Month Excel
-                    </button>
-                </div>
-            </div>
-        </header>
+def admin_version():
+    return hashlib.sha256(admin_hash().encode()).hexdigest()
 
-        <div class="grid grid-cols-1 md:grid-cols-3 gap-5">
-            <div class="bg-white p-6 rounded-2xl border border-slate-200/80 card-shadow">
-                <div class="flex items-center justify-between">
-                    <p class="text-xs text-slate-400 font-bold uppercase tracking-wider">Total Staff</p>
-                    <span class="w-8 h-8 rounded-lg bg-slate-100 flex items-center justify-center text-slate-600 font-bold text-xs">👥</span>
-                </div>
-                <p id="kpi-total" class="text-3xl font-extrabold text-slate-900 mt-2">0</p>
-            </div>
-            
-            <div class="bg-white p-6 rounded-2xl border border-slate-200/80 card-shadow border-l-4 border-l-emerald-500">
-                <div class="flex items-center justify-between">
-                    <p class="text-xs text-emerald-600 font-bold uppercase tracking-wider">Present Today</p>
-                    <span class="w-8 h-8 rounded-lg bg-emerald-50 flex items-center justify-center text-emerald-600 font-bold text-xs">✅</span>
-                </div>
-                <p id="kpi-present" class="text-3xl font-extrabold text-emerald-600 mt-2">0</p>
-            </div>
-            
-            <div class="bg-white p-6 rounded-2xl border border-slate-200/80 card-shadow border-l-4 border-l-rose-500">
-                <div class="flex items-center justify-between">
-                    <p class="text-xs text-rose-600 font-bold uppercase tracking-wider">Absent Today</p>
-                    <span class="w-8 h-8 rounded-lg bg-rose-50 flex items-center justify-center text-rose-600 font-bold text-xs">⚠️</span>
-                </div>
-                <p id="kpi-absent" class="text-3xl font-extrabold text-rose-600 mt-2">0</p>
-            </div>
-        </div>
+def csrf():
+    if not session.get("csrf"):
+        session["csrf"]=secrets.token_urlsafe(32)
+    return session["csrf"]
 
-        <div class="bg-white rounded-2xl border border-slate-200/80 card-shadow overflow-hidden">
-            <div class="px-6 py-4 border-b border-slate-100 flex items-center justify-between bg-slate-50/50">
-                <h2 class="text-sm font-bold text-slate-800 uppercase tracking-wide">Attendance Timesheet</h2>
-                <span class="text-xs font-semibold text-slate-400 bg-white border border-slate-200 px-2.5 py-1 rounded-full shadow-sm">Auto-refresh (10s)</span>
-            </div>
-            <div class="overflow-x-auto">
-                <table class="w-full text-left border-collapse">
-                    <thead>
-                        <tr class="text-[11px] font-extrabold uppercase text-slate-400 bg-slate-50 border-b border-slate-200/80">
-                            <th class="py-3.5 px-6">Employee</th>
-                            <th class="py-3.5 px-4">Department</th>
-                            <th class="py-3.5 px-4 text-center">Clock In</th>
-                            <th class="py-3.5 px-4 text-center">Clock Out</th>
-                            <th class="py-3.5 px-6 text-right">Status</th>
-                        </tr>
-                    </thead>
-                    <tbody id="report-body" class="divide-y divide-slate-100 text-sm bg-white">
-                    </tbody>
-                </table>
-            </div>
-        </div>
-    </div>
+STYLE = """
+:root{--navy:#09233e;--ink:#13253b;--orange:#f26022;--muted:#64748b;--line:#e3e8ee;--bg:#f7f9fb}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 'IBM Plex Sans Arabic',Tahoma,Arial,sans-serif}
+a{text-decoration:none;color:inherit}button,input,select{font:inherit}button{cursor:pointer}
+.layout{display:grid;grid-template-columns:245px minmax(0,1fr);min-height:100vh}
+aside{background:var(--navy);color:white;padding:24px 18px}aside a{display:block;padding:11px 14px;border-radius:8px;margin:5px 0;color:#dce7f2}aside a:hover,aside a.active{background:#ffffff18;color:white;border-inline-start:3px solid var(--orange)}
+.brand{font-size:24px;font-weight:800;letter-spacing:1px}.brand b{color:var(--orange)}small{color:var(--muted)}aside small{color:#b5c9dc}
+main{min-width:0;padding:26px}header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:20px}
+h1,h2,p{margin:0 0 12px}h1{font-size:26px}h2{font-size:17px}.panel{background:white;border:1px solid var(--line);border-radius:12px;padding:20px;margin:16px 0;box-shadow:0 2px 8px #09233e08}
+.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}.kpi{background:white;border:1px solid var(--line);border-top:3px solid var(--orange);border-radius:10px;padding:16px}.kpi strong{font-size:30px;display:block}
+form.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px;align-items:end}label{display:block;font-size:13px;font-weight:bold}input,select{width:100%;min-width:0;border:1px solid #ccd7e2;border-radius:7px;padding:10px;background:white;color:var(--ink)}button,.btn{display:inline-block;background:var(--orange);color:white;border:0;border-radius:7px;padding:10px 16px;font-weight:bold}.secondary{background:var(--navy)}.outline{background:white;color:var(--navy);border:1px solid var(--line)}
+.table{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{text-align:start;padding:12px;border-bottom:1px solid var(--line)}th{background:#eff3f7;font-size:13px}tr:hover td{background:#fbfcfd}
+.notice{padding:12px;border-radius:8px;background:#fff1e8;border:1px solid #fed7bd;margin-bottom:12px}.status{font-weight:bold}.foot{margin-top:24px;color:var(--muted);font-size:12px;text-align:center}
+.login{max-width:430px;margin:7vh auto;padding:32px;background:white;border:1px solid var(--line);border-radius:18px}.login label{margin-top:16px}.login button{width:100%;margin-top:22px}
+@media(max-width:850px){.layout{grid-template-columns:1fr}aside{padding:12px}aside nav{display:flex;overflow:auto;gap:5px}aside nav a{white-space:nowrap}main{padding:14px}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.login{margin:24px 14px}}
+"""
+SHELL = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ZIGTech Time Attends</title><style>{{style}}</style></head><body>
+{% if logged %}<div class="layout"><aside><div class="brand"><b>ZIG</b>TECH</div><small>TIME ATTENDS / ADMS</small><nav>
+{% for key,title in nav %}<a class="{{'active' if page==key else ''}}" href="/?page={{key}}">{{title}}</a>{% endfor %}
+</nav></aside><main><header><div><small>ZIGTech / {{title}}</small><h1>{{title}}</h1></div><form method="post" action="/logout"><input type="hidden" name="csrf" value="{{token}}"><button class="secondary">تسجيل الخروج</button></form></header>
+{% for message in get_flashed_messages() %}<div class="notice">{{message}}</div>{% endfor %}
+{{body|safe}}<div class="foot">Developed by naderelsayed · ZIGTech · Based on ZKTeco ADMS Attendance Dashboard (MIT)</div></main></div>
+{% else %}<div class="login"><div class="brand"><b>ZIG</b>TECH</div><small>TIME ATTENDS</small><h1>تسجيل الدخول</h1><p>نظام إدارة الحضور والانصراف</p>{% for message in get_flashed_messages() %}<div class="notice">{{message}}</div>{% endfor %}
+<form method="post"><input type="hidden" name="csrf" value="{{token}}"><label>اسم المستخدم<input name="username" autocomplete="username" required></label><label>كلمة المرور<input name="password" type="password" autocomplete="current-password" required></label><button>دخول النظام</button></form><div class="foot">Developed by naderelsayed</div></div>{% endif %}</body></html>"""
+NAV=[("dashboard","لوحة التحكم"),("employees","الموظفون"),("branches","الفروع"),("shifts","الدوام والشيفتات"),("leaves","الإجازات"),("devices","أجهزة البصمة"),("reports","التقارير"),("settings","الإعدادات")]
+def shell(page,body="",logged=True):
+    return render_template_string(SHELL,style=STYLE,logged=logged,nav=NAV,page=page,title=dict(NAV).get(page,""),body=body,token=csrf())
 
-    <script>
-        const today = new Date();
-        document.getElementById('date-picker').valueAsDate = today;
-        document.getElementById('month-picker').value = today.toISOString().slice(0,7);
+@app.route("/login",methods=["GET","POST"])
+def login():
+    if request.method=="POST":
+        bucket=int(time.time())//900
+        query("DELETE FROM zig_login_attempts WHERE bucket<?",(bucket-2,))
+        counts=query("INSERT INTO zig_login_attempts(bucket,count) VALUES (?,1) ON CONFLICT(bucket) DO UPDATE SET count=count+1 RETURNING count",(bucket,))
+        if int(counts[0][0])>15:
+            flash("محاولات كثيرة. حاول بعد انتهاء فترة الحماية.")
+            return shell("login",logged=False),429
+        if request.form.get("username")=="admin" and check_password_hash(admin_hash(),request.form.get("password","")[:256]):
+            query("DELETE FROM zig_login_attempts WHERE bucket=?",(bucket,))
+            session.clear()
+            session["admin"]=True
+            session["version"]=admin_version()
+            session.permanent=True
+            csrf()
+            return redirect("/")
+        flash("بيانات الدخول غير صحيحة")
+    return shell("login",logged=False)
 
-        function getInitials(name) {
-            if (!name) return "??";
-            const parts = name.trim().split(" ");
-            if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
-            return name.substring(0, 2).toUpperCase();
-        }
+@app.post("/logout")
+def logout():
+    session.clear()
+    return redirect("/login")
 
-        async function fetchReport() {
-            const date = document.getElementById('date-picker').value;
-            try {
-                const res = await fetch(`/api/report?date=${date}`);
-                if (!res.ok) throw new Error('Report unavailable');
-                const data = await res.json();
+def value(key,limit=120,required=True):
+    v=request.form.get(key,"").strip()
+    if len(v)>limit or (required and not v):
+        raise ValueError("راجع البيانات المدخلة")
+    return v
 
-                document.getElementById('kpi-total').innerText = data.total_employees || 0;
-                document.getElementById('kpi-present').innerText = data.present || 0;
-                document.getElementById('kpi-absent').innerText = data.absent || 0;
+def valid_choice(table,col,v):
+    # Table/column names are supplied only by internal code, not request data.
+    if v and not query("SELECT 1 FROM "+table+" WHERE "+col+"=?",(v,)):
+        raise ValueError("الاختيار غير موجود")
 
-                const tbody = document.getElementById('report-body');
-                tbody.innerHTML = '';
+def report_rows(day):
+    rows=records(day)
+    assignments={p:(b,s) for p,b,s in query("SELECT pin,branch,shift FROM zig_assignments")}
+    shifts={n:(a,b) for n,a,b in query("SELECT name,starts,ends FROM zig_shifts")}
+    leaves={p for (p,) in query("SELECT DISTINCT pin FROM zig_leaves WHERE starts<=? AND ends>=?",(day,day))}
+    for r in rows:
+        r["branch"],r["shift"]=assignments.get(r["pin"],("",""))
+        r["hours"]="—"
+        r["late"]="—"
+        a,b=r["time_in"],r["time_out"]
+        if a!="--:--" and b!="--:--":
+            secs=(datetime.strptime(b,"%H:%M:%S")-datetime.strptime(a,"%H:%M:%S")).total_seconds()
+            r["hours"]="%d:%02d"%(secs//3600,(secs%3600)//60)
+        if r["pin"] in leaves and r["status"]=="Absent":
+            r["status"]="Leave"
+        if a!="--:--" and r["shift"] in shifts:
+            start,_=shifts[r["shift"]]
+            r["late"]=str(max(0,int((datetime.strptime(a,"%H:%M:%S")-datetime.strptime(start,"%H:%M")).total_seconds()//60)))
+    return rows
 
-                if (!data.records || data.records.length === 0) {
-                    tbody.innerHTML = '<tr><td colspan="5" class="p-8 text-center text-slate-400 font-medium">No records found for the selected date.</td></tr>';
-                    return;
-                }
+FIELDS = """<form method="post" action="/manage/{{page}}" class="fields"><input type="hidden" name="csrf" value="{{token}}">
+{% for name,label,typ,choices in fields %}<label>{{label}}{% if typ=='select' %}<select name="{{name}}"><option value="">—</option>{% for option in choices %}<option value="{{option}}">{{option}}</option>{% endfor %}</select>{% else %}<input name="{{name}}" type="{{typ}}" {% if name!='department' %}required{% endif %}></label>{% endif %}{% endfor %}<button>حفظ / تعديل</button></form>"""
+TABLE = """<div class="table"><table><thead><tr>{% for h in headers %}<th>{{h}}</th>{% endfor %}</tr></thead><tbody>{% for row in rows %}<tr>{% for cell in row %}<td>{{cell}}</td>{% endfor %}</tr>{% else %}<tr><td colspan="{{headers|length}}">لا توجد بيانات حتى الآن</td></tr>{% endfor %}</tbody></table></div>"""
+def table(headers,rows):
+    return render_template_string(TABLE,headers=headers,rows=rows)
+def panel(content):
+    return '<section class="panel">'+content+'</section>'
 
-                data.records.forEach(emp => {
-                    const isPresent = emp.status === "Present";
-                    const esc = v => String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-                    const initials = esc(getInitials(emp.name));
-                    
-                    const statusBadge = isPresent 
-                        ? `<span class="inline-flex items-center gap-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200/60 px-3 py-1 rounded-full text-xs font-bold">
-                             <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> Present
-                           </span>`
-                        : `<span class="inline-flex items-center gap-1.5 bg-rose-50 text-rose-700 border border-rose-200/60 px-3 py-1 rounded-full text-xs font-bold">
-                             <span class="w-1.5 h-1.5 rounded-full bg-rose-500"></span> Absent
-                           </span>`;
+@app.post("/manage/<page>")
+def manage(page):
+    try:
+        if page=="branches":
+            query("INSERT OR IGNORE INTO zig_branches(name) VALUES (?)",(value("name"),))
+        elif page=="shifts":
+            n,a,b=value("name"),value("starts",5),value("ends",5)
+            if datetime.strptime(b,"%H:%M")<=datetime.strptime(a,"%H:%M"):
+                raise ValueError("الشيفت الليلي غير مدعوم في هذه النسخة")
+            query("INSERT INTO zig_shifts(name,starts,ends) VALUES (?,?,?) ON CONFLICT(name) DO UPDATE SET starts=excluded.starts,ends=excluded.ends",(n,a,b))
+        elif page=="employees":
+            p,n,d=value("pin",64),value("name"),value("department",120,False)
+            branch,shift=value("branch",120,False),value("shift",120,False)
+            valid_choice("zig_branches","name",branch);valid_choice("zig_shifts","name",shift)
+            query("INSERT INTO staff(pin,name,department) VALUES (?,?,?) ON CONFLICT(pin) DO UPDATE SET name=excluded.name,department=excluded.department",(p,n,d))
+            query("INSERT INTO zig_assignments(pin,branch,shift) VALUES (?,?,?) ON CONFLICT(pin) DO UPDATE SET branch=excluded.branch,shift=excluded.shift",(p,branch,shift))
+        elif page=="leaves":
+            p,a,b,k=value("pin",64),value("starts",10),value("ends",10),value("kind")
+            valid_choice("staff","pin",p)
+            if date.fromisoformat(a)>date.fromisoformat(b): raise ValueError("تاريخ النهاية قبل البداية")
+            query("INSERT INTO zig_leaves(id,pin,starts,ends,kind) VALUES (?,?,?,?,?)",(secrets.token_hex(12),p,a,b,k))
+        elif page=="devices":
+            s,n,b=value("sn",100),value("name"),value("branch",120,False)
+            valid_choice("zig_branches","name",b)
+            query("INSERT INTO zig_devices(sn,name,branch) VALUES (?,?,?) ON CONFLICT(sn) DO UPDATE SET name=excluded.name,branch=excluded.branch",(s,n,b))
+        elif page=="settings":
+            current=value("current",256)
+            new=value("new",256)
+            if len(new)<8: raise ValueError("كلمة المرور 8 أحرف على الأقل")
+            if not check_password_hash(admin_hash(),current): raise ValueError("كلمة المرور الحالية غير صحيحة")
+            if new!=value("confirm",256): raise ValueError("كلمتا المرور غير متطابقتين")
+            query("UPDATE zig_admin SET password_hash=? WHERE id=1",(generate_password_hash(new),))
+            session["version"]=admin_version()
+        else: abort(404)
+        flash("تم الحفظ")
+    except ValueError as exc:
+        flash(str(exc))
+    return redirect("/?page="+page)
 
-                    const row = `
-                        <tr class="hover:bg-slate-50/80 transition-colors">
-                            <td class="py-4 px-6">
-                                <div class="flex items-center gap-3">
-                                    <div class="w-9 h-9 rounded-full bg-slate-100 border border-slate-200 text-slate-700 font-extrabold text-xs flex items-center justify-center shrink-0">
-                                        ${initials}
-                                    </div>
-                                    <div>
-                                        <p class="font-bold text-slate-900">${esc(emp.name)}</p>
-                                        <p class="text-[11px] font-mono text-slate-400">ID #${esc(emp.pin)}</p>
-                                    </div>
-                                </div>
-                            </td>
-                            <td class="py-4 px-4 font-medium text-slate-500 text-xs">${esc(emp.dept)}</td>
-                            <td class="py-4 px-4 text-center font-mono ${emp.time_in !== '--:--' ? 'text-emerald-600 font-bold text-sm' : 'text-slate-300'}">${emp.time_in}</td>
-                            <td class="py-4 px-4 text-center font-mono ${emp.time_out !== '--:--' ? 'text-amber-600 font-bold text-sm' : 'text-slate-300'}">${emp.time_out}</td>
-                            <td class="py-4 px-6 text-right">${statusBadge}</td>
-                        </tr>
-                    `;
-                    tbody.innerHTML += row;
-                });
-            } catch (e) {
-                console.error("Fetch error:", e);
-            }
-        }
+@app.get("/reports/export")
+def enhanced_export():
+    day=request.args.get("date",today_sa().isoformat())
+    try: date.fromisoformat(day)
+    except ValueError: abort(400)
+    out=StringIO();out.write("\ufeff");w=csv.writer(out,delimiter=";")
+    keys=["pin","name","dept","branch","shift","time_in","time_out","hours","late","status"]
+    w.writerow(keys)
+    for r in report_rows(day): w.writerow([csv_safe(r[k]) for k in keys])
+    return Response(out.getvalue(),mimetype="text/csv",headers={"Content-Disposition":'attachment; filename="zigtech-daily.csv"'})
 
-        function exportCSV(type) {
-            if (type === 'day') {
-                const date = document.getElementById('date-picker').value;
-                window.location.href = `/api/export?date=${date}`;
-            } else if (type === 'month') {
-                const month = document.getElementById('month-picker').value;
-                window.location.href = `/api/export_month?month=${month}`;
-            }
-        }
-
-        fetchReport();
-        setInterval(() => {
-            const datePicker = document.getElementById('date-picker');
-            const todayStr = new Date().toISOString().split('T')[0];
-            if (datePicker.value === todayStr) { fetchReport(); }
-        }, 10000);
-    </script>
-<footer style="text-align:center;padding:24px;color:#64748b;font-size:13px">Developed by naderelsayed · ZIGTech · Based on ZKTeco ADMS Attendance Dashboard (MIT)</footer>
-</body>
-</html>
-'''
-
-@app.route('/')
+@app.route("/")
 def dashboard():
-    return render_template_string(DASHBOARD_HTML)
+    page=request.args.get("page","dashboard")
+    if page not in dict(NAV): abort(404)
+    day=request.args.get("date",today_sa().isoformat())
+    try: date.fromisoformat(day)
+    except ValueError: abort(400)
+    branches=[r[0] for r in query("SELECT name FROM zig_branches ORDER BY name")]
+    shifts=[r[0] for r in query("SELECT name FROM zig_shifts ORDER BY name")]
+    fields=[];headers=[];rows=[];body=""
+    if page in ("dashboard","reports"):
+        report=report_rows(day)
+        if page=="dashboard":
+            devices_count=query("SELECT COUNT(*) FROM zig_devices")[0][0]
+            body=render_template_string('<div class="cards">{% for title,n in cards %}<div class="kpi"><small>{{title}}</small><strong>{{n}}</strong></div>{% endfor %}</div>',cards=[("الموظفون",len(report)),("الحضور",sum(r["status"]=="Present" for r in report)),("الغياب",sum(r["status"]=="Absent" for r in report)),("الأجهزة المسجلة",devices_count)])
+        body+=panel(render_template_string("""<form method="get" class="fields"><input type="hidden" name="page" value="{{page}}"><label>تاريخ التقرير<input type="date" name="date" value="{{day}}"></label><button>عرض</button><a class="btn secondary" href="/reports/export?date={{day}}">تصدير يومي CSV</a><a class="btn outline" href="/api/export_month?month={{day[:7]}}">تصدير شهري CSV</a></form>""",page=page,day=day))
+        headers=["الرقم","الموظف","القسم","الفرع","الشيفت","أول بصمة","آخر بصمة","المدة","تأخير (دقيقة)","الحالة"]
+        keys=["pin","name","dept","branch","shift","time_in","time_out","hours","late","status"]
+        rows=[[r[k] for k in keys] for r in report]
+    elif page=="employees":
+        fields=[("pin","رقم الموظف","text",[]),("name","الاسم","text",[]),("department","القسم","text",[]),("branch","الفرع","select",branches),("shift","الشيفت","select",shifts)]
+        headers=["رقم الموظف","الاسم","القسم","الفرع","الشيفت"]
+        rows=query("SELECT staff.pin,name,department,COALESCE(branch,''),COALESCE(shift,'') FROM staff LEFT JOIN zig_assignments ON staff.pin=zig_assignments.pin ORDER BY staff.pin")
+    elif page=="branches":
+        fields=[("name","اسم الفرع","text",[])]
+        headers=["الفرع"];rows=[(x,) for x in branches]
+    elif page=="shifts":
+        fields=[("name","اسم الشيفت","text",[]),("starts","بداية الدوام","time",[]),("ends","نهاية الدوام","time",[])]
+        headers=["الشيفت","البداية","النهاية"];rows=query("SELECT name,starts,ends FROM zig_shifts")
+    elif page=="leaves":
+        fields=[("pin","رقم الموظف","select",[r[0] for r in query("SELECT pin FROM staff")]),("starts","من","date",[]),("ends","إلى","date",[]),("kind","نوع الإجازة","text",[])]
+        headers=["الموظف","من","إلى","النوع"];rows=query("SELECT pin,starts,ends,kind FROM zig_leaves ORDER BY starts DESC")
+    elif page=="devices":
+        fields=[("sn","Serial Number","text",[]),("name","اسم الجهاز","text",[]),("branch","الفرع","select",branches)]
+        headers=["السيريال","الاسم","الفرع","آخر اتصال (الرياض)"]
+        rows=query("SELECT zig_devices.sn,name,branch,COALESCE(last_seen,'لم يتصل') FROM zig_devices LEFT JOIN terminals ON zig_devices.sn=terminals.sn")
+        body=panel("ADMS: استخدم عنوان الاستضافة والمنفذ 443 إذا كان الجهاز يدعم HTTPS. التسجيل متاح بدون حد ترخيص برمجي؛ استقبال البيانات في وضع الاختبار فقط حتى اعتماد مصادقة الأجهزة.")
+    elif page=="settings":
+        fields=[("current","الباسورد الحالي","password",[]),("new","الباسورد الجديد","password",[]),("confirm","تأكيد الباسورد","password",[])]
+    if fields:
+        body+=panel(render_template_string(FIELDS,page=page,fields=fields,token=csrf()).replace("</select>","</select></label>"))
+    if headers: body+=panel(table(headers,rows))
+    return shell(page,body)
 
-if __name__ == '__main__':
-    host = os.getenv("HOST", "0.0.0.0")
-    port = int(os.getenv("PORT", 8000))
-    app.run(host=host, port=port)
+if __name__=="__main__":
+    app.run(host=os.getenv("HOST","0.0.0.0"),port=int(os.getenv("PORT",8000)))

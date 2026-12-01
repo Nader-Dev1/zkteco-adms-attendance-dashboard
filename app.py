@@ -1,4 +1,6 @@
 import sqlite3
+import hmac
+from flask import abort
 import csv
 import calendar
 import os
@@ -34,24 +36,29 @@ def init_db():
         )
     ''')
     
-    # Generic sample employee data for open-source publication
-    employees = [
-        ('1', 'John Doe', 'Engineering'),
-        ('2', 'Jane Smith', 'Human Resources'),
-        ('3', 'Alex Johnson', 'IT & Security'),
-        ('4', 'Michael Brown', 'Operations'),
-        ('5', 'Emily Davis', 'Finance'),
-        ('6', 'David Wilson', 'Logistics'),
-        ('7', 'Sarah Miller', 'Marketing'),
-        ('8', 'James Taylor', 'Sales'),
-        ('9', 'Robert Anderson', 'Management'),
-        ('10', 'William Thomas', 'Quality Control')
-    ]
-    cursor.executemany("INSERT OR REPLACE INTO employees (pin, name, department) VALUES (?, ?, ?)", employees)
     conn.commit()
     conn.close()
 
-init_db()
+# Cloud deployments must fail closed until persistent storage is configured.
+# The original SQLite implementation remains available for local development.
+@app.before_request
+def protect_routes():
+    if os.getenv("VERCEL"):
+        return Response("ZIGTech setup pending: persistent storage and authentication required.", status=503, mimetype="text/plain")
+    secret = os.getenv("ZIGTECH_ADMIN_PASSWORD")
+    if request.path.startswith("/iclock/"):
+        allowed = {x.strip() for x in os.getenv("ZIGTECH_DEVICE_SERIALS", "").split(",") if x.strip()}
+        if request.args.get("SN", "") not in allowed:
+            abort(403)
+    else:
+        auth = request.authorization
+        if not secret or not auth or not hmac.compare_digest(auth.username or "", "admin") or not hmac.compare_digest(auth.password or "", secret):
+            return Response("Authentication required", 401, {"WWW-Authenticate": 'Basic realm="ZIGTech"'})
+
+@app.before_request
+def prepare_local_database():
+    if not os.getenv("VERCEL"):
+        init_db()
 
 def safe_extract_time(ts_str):
     if not ts_str:
@@ -251,7 +258,7 @@ DASHBOARD_HTML = '''
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ZKTeco ADMS | Attendance Dashboard</title>
+    <title>ZIGTech Time Attends | Attendance Dashboard</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     <style>
@@ -268,8 +275,8 @@ DASHBOARD_HTML = '''
                 <div class="flex items-center gap-3">
                     <div class="w-10 h-10 rounded-xl bg-slate-900 text-white font-extrabold flex items-center justify-center text-lg">Z</div>
                     <div>
-                        <h1 class="text-xl font-bold text-slate-900 tracking-tight">ZKTeco ADMS Attendance System</h1>
-                        <p class="text-xs font-semibold text-slate-400">Biometric Face ID Real-Time Tracking</p>
+                        <h1 class="text-xl font-bold text-slate-900 tracking-tight">ZIGTech Time Attends</h1>
+                        <p class="text-xs font-semibold text-slate-400">Smart Attendance · ADMS</p>
                     </div>
                 </div>
             </div>
@@ -427,6 +434,7 @@ DASHBOARD_HTML = '''
             if (datePicker.value === todayStr) { fetchReport(); }
         }, 10000);
     </script>
+<footer style="text-align:center;padding:24px;color:#64748b;font-size:13px">Developed by naderelsayed · ZIGTech · Based on ZKTeco ADMS Attendance Dashboard (MIT)</footer>
 </body>
 </html>
 '''

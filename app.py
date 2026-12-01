@@ -5,6 +5,7 @@ import urllib.error
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 import hmac
+import ipaddress
 import hashlib
 import secrets
 import time
@@ -62,6 +63,9 @@ def init_db():
         pin TEXT PRIMARY KEY, name TEXT NOT NULL, department TEXT NOT NULL DEFAULT '')""")
     query("CREATE INDEX IF NOT EXISTS punches_ts ON punches(ts,pin)")
     query("CREATE TABLE IF NOT EXISTS zig_branches (name TEXT PRIMARY KEY)")
+    query("CREATE TABLE IF NOT EXISTS zig_companies (id TEXT PRIMARY KEY, name_ar TEXT NOT NULL, name_en TEXT NOT NULL)")
+    query("CREATE TABLE IF NOT EXISTS zig_branch_company (branch TEXT PRIMARY KEY, company_id TEXT NOT NULL, display_name TEXT NOT NULL)")
+    query("CREATE TABLE IF NOT EXISTS zig_device_network (sn TEXT PRIMARY KEY, ip TEXT NOT NULL, port TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_shifts (name TEXT PRIMARY KEY, starts TEXT NOT NULL, ends TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_assignments (pin TEXT PRIMARY KEY, branch TEXT NOT NULL DEFAULT '', shift TEXT NOT NULL DEFAULT '')")
     query("CREATE TABLE IF NOT EXISTS zig_leaves (id TEXT PRIMARY KEY, pin TEXT NOT NULL, starts TEXT NOT NULL, ends TEXT NOT NULL, kind TEXT NOT NULL)")
@@ -259,7 +263,7 @@ SHELL = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 {{body|safe}}<div class="foot">Developed by naderelsayed · ZIGTech · Based on ZKTeco ADMS Attendance Dashboard (MIT)</div></main></div>
 {% else %}<div class="login-wrap"><section class="login-side"><div class="brand"><b>ZIG</b>TECH · YAQOUB</div><h1>إدارة الحضور والانصراف</h1><p>منصة موحدة لإدارة الموظفين والفروع وأجهزة البصمة.</p><p dir="ltr">Workforce management · ADMS cloud</p></section><div class="login"><div class="brand"><b>ZIG</b>TECH</div><small>TIME ATTENDS</small><h1>تسجيل الدخول</h1><p>نظام إدارة الحضور والانصراف</p>{% for message in get_flashed_messages() %}<div class="notice">{{message}}</div>{% endfor %}
 <form method="post"><input type="hidden" name="csrf" value="{{token}}"><label>اسم المستخدم<input name="username" autocomplete="username" required></label><label>كلمة المرور<input name="password" type="password" autocomplete="current-password" required></label><button>دخول النظام</button></form><div class="foot">Developed by naderelsayed</div></div></div>{% endif %}</body></html>"""
-NAV=[("dashboard","لوحة التحكم"),("employees","الموظفون"),("branches","الفروع"),("shifts","الدوام والشيفتات"),("leaves","الإجازات"),("devices","أجهزة البصمة"),("reports","التقارير"),("settings","الإعدادات")]
+NAV=[("dashboard","لوحة التحكم"),("employees","الموظفون"),("companies","الشركات"),("branches","الفروع"),("shifts","الدوام والشيفتات"),("leaves","الإجازات"),("devices","أجهزة البصمة"),("reports","التقارير"),("settings","الإعدادات")]
 def shell(page,body="",logged=True):
     return render_template_string(SHELL,style=STYLE,logged=logged,nav=NAV,page=page,title=dict(NAV).get(page,""),body=body,token=csrf())
 
@@ -322,7 +326,7 @@ def report_rows(day):
     return rows
 
 FIELDS = """<form method="post" action="/manage/{{page}}" class="fields"><input type="hidden" name="csrf" value="{{token}}">
-{% for name,label,typ,choices in fields %}<label>{{label}}{% if typ=='select' %}<select name="{{name}}"><option value="">—</option>{% for option in choices %}<option value="{{option}}">{{option}}</option>{% endfor %}</select>{% else %}<input name="{{name}}" type="{{typ}}" {% if name!='department' %}required{% endif %}></label>{% endif %}{% endfor %}<button>حفظ / تعديل</button></form>"""
+{% for name,label,typ,choices in fields %}<label>{{label}}{% if typ=='select' %}<select name="{{name}}"><option value="">—</option>{% for option in choices %}<option value="{{option}}">{{option}}</option>{% endfor %}</select>{% else %}<input name="{{name}}" type="{{typ}}" {% if name not in ['department','ip','port'] %}required{% endif %}></label>{% endif %}{% endfor %}<button>حفظ / تعديل</button></form>"""
 TABLE = """<div class="table"><table><thead><tr>{% for h in headers %}<th>{{h}}</th>{% endfor %}</tr></thead><tbody>{% for row in rows %}<tr>{% for cell in row %}<td>{{cell}}</td>{% endfor %}</tr>{% else %}<tr><td colspan="{{headers|length}}">لا توجد بيانات حتى الآن</td></tr>{% endfor %}</tbody></table></div>"""
 def table(headers,rows):
     return render_template_string(TABLE,headers=headers,rows=rows)
@@ -332,8 +336,17 @@ def panel(content):
 @app.post("/manage/<page>")
 def manage(page):
     try:
-        if page=="branches":
-            query("INSERT OR IGNORE INTO zig_branches(name) VALUES (?)",(value("name"),))
+        if page=="companies":
+            key,ar,en=value("id",64),value("name_ar"),value("name_en")
+            query("INSERT INTO zig_companies(id,name_ar,name_en) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET name_ar=excluded.name_ar,name_en=excluded.name_en",(key,ar,en))
+        elif page=="branches":
+            key,name,company=value("branch_key",120),value("name"),value("company",64)
+            valid_choice("zig_companies","id",company)
+            old=query("SELECT company_id FROM zig_branch_company WHERE branch=?",(key,))
+            if old and old[0][0]!=company:
+                raise ValueError("لا يمكن نقل فرع قائم بين الشركات")
+            query("INSERT OR IGNORE INTO zig_branches(name) VALUES (?)",(key,))
+            query("INSERT INTO zig_branch_company(branch,company_id,display_name) VALUES (?,?,?) ON CONFLICT(branch) DO UPDATE SET display_name=excluded.display_name",(key,company,name))
         elif page=="shifts":
             n,a,b=value("name"),value("starts",5),value("ends",5)
             if datetime.strptime(b,"%H:%M")<=datetime.strptime(a,"%H:%M"):
@@ -353,7 +366,12 @@ def manage(page):
         elif page=="devices":
             s,n,b=value("sn",100),value("name"),value("branch",120,False)
             valid_choice("zig_branches","name",b)
+            ip=value("ip",45,False)
+            if ip: ip=str(ipaddress.ip_address(ip))
+            port=value("port",5,False) or "443"
+            if not port.isdigit() or not 1<=int(port)<=65535: raise ValueError("Invalid port")
             query("INSERT INTO zig_devices(sn,name,branch) VALUES (?,?,?) ON CONFLICT(sn) DO UPDATE SET name=excluded.name,branch=excluded.branch",(s,n,b))
+            query("INSERT INTO zig_device_network(sn,ip,port) VALUES (?,?,?) ON CONFLICT(sn) DO UPDATE SET ip=excluded.ip,port=excluded.port",(s,ip,port))
         elif page=="settings":
             current=value("current",256)
             new=value("new",256)
@@ -433,7 +451,9 @@ def monthly_xlsx():
     literal(ws.cell(1,1),("كشف الحضور والانصراف الشهري" if ar else "Monthly Attendance Report"))
     ws.cell(1,1).font=Font(name="Arial",size=20,bold=True,color=navy)
     ws.merge_cells("A2:L2")
-    literal(ws["A2"],branch+" | "+month)
+    company_info=query("SELECT c.name_ar,c.name_en,b.display_name FROM zig_branch_company b JOIN zig_companies c ON c.id=b.company_id WHERE b.branch=?",(branch,))
+    company_name,branch_name=(company_info[0][0 if ar else 1],company_info[0][2]) if company_info else ("",branch)
+    literal(ws["A2"]," | ".join(x for x in (company_name,branch_name,month) if x))
     ws["A2"].font=Font(name="Arial",size=13,bold=True,color=navy)
     ws.row_dimensions[1].height=32
     ws.row_dimensions[2].height=25
@@ -476,6 +496,7 @@ def monthly_xlsx():
                 literal(z,"—")
             else:
                 literal(z,"لا بصمة" if ar else "No punch")
+        total_refs=[ws.cell(r,6+i*3).coordinate for i in range(count)]
         total=ws.cell(r,last);total.value="=SUM("+",".join(total_refs)+")" if total_refs else 0;total.number_format="[h]:mm";paint(total,light,True)
         ws.row_dimensions[r].height=25
     footer=6+len(employees)
@@ -526,9 +547,14 @@ def dashboard():
         fields=[("pin","رقم الموظف","text",[]),("name","الاسم","text",[]),("department","القسم","text",[]),("branch","الفرع","select",branches),("shift","الشيفت","select",shifts)]
         headers=["رقم الموظف","الاسم","القسم","الفرع","الشيفت"]
         rows=query("SELECT staff.pin,name,department,COALESCE(branch,''),COALESCE(shift,'') FROM staff LEFT JOIN zig_assignments ON staff.pin=zig_assignments.pin ORDER BY staff.pin")
+    elif page=="companies":
+        fields=[("id","كود الشركة","text",[]),("name_ar","اسم الشركة بالعربية","text",[]),("name_en","Company name","text",[])]
+        headers=["الكود","الاسم بالعربية","English name"]
+        rows=query("SELECT id,name_ar,name_en FROM zig_companies ORDER BY id")
     elif page=="branches":
-        fields=[("name","اسم الفرع","text",[])]
-        headers=["الفرع"];rows=[(x,) for x in branches]
+        fields=[("branch_key","كود الفرع (فريد)","text",[]),("name","اسم الفرع","text",[]),("company","كود الشركة","select",[r[0] for r in query("SELECT id FROM zig_companies ORDER BY id")])]
+        headers=["كود الفرع","الفرع","الشركة"]
+        rows=query("SELECT z.name,COALESCE(b.display_name,z.name),COALESCE(c.name_ar,'') FROM zig_branches z LEFT JOIN zig_branch_company b ON z.name=b.branch LEFT JOIN zig_companies c ON b.company_id=c.id ORDER BY z.name")
     elif page=="shifts":
         fields=[("name","اسم الشيفت","text",[]),("starts","بداية الدوام","time",[]),("ends","نهاية الدوام","time",[])]
         headers=["الشيفت","البداية","النهاية"];rows=query("SELECT name,starts,ends FROM zig_shifts")
@@ -536,8 +562,8 @@ def dashboard():
         fields=[("pin","رقم الموظف","select",[r[0] for r in query("SELECT pin FROM staff")]),("starts","من","date",[]),("ends","إلى","date",[]),("kind","نوع الإجازة","text",[])]
         headers=["الموظف","من","إلى","النوع"];rows=query("SELECT pin,starts,ends,kind FROM zig_leaves ORDER BY starts DESC")
     elif page=="devices":
-        fields=[("sn","Serial Number","text",[]),("name","اسم الجهاز","text",[]),("branch","الفرع","select",branches)]
-        headers=["السيريال","الاسم","الفرع","آخر اتصال (الرياض)"]
+        fields=[("sn","Serial Number","text",[]),("name","اسم الجهاز","text",[]),("branch","الفرع","select",branches),("ip","IP Address","text",[]),("port","Port","number",[])]
+        headers=["السيريال","الاسم","الفرع","IP Address","Port","آخر اتصال (الرياض)"]
         rows=query("SELECT zig_devices.sn,name,branch,COALESCE(last_seen,'لم يتصل') FROM zig_devices LEFT JOIN terminals ON zig_devices.sn=terminals.sn")
         body=panel("ADMS: استخدم عنوان الاستضافة والمنفذ 443 إذا كان الجهاز يدعم HTTPS. التسجيل متاح بدون حد ترخيص برمجي؛ استقبال البيانات في وضع الاختبار فقط حتى اعتماد مصادقة الأجهزة.")
     elif page=="settings":

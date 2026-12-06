@@ -75,6 +75,8 @@ def init_db():
     query("CREATE TABLE IF NOT EXISTS zig_devices (sn TEXT PRIMARY KEY, name TEXT NOT NULL, branch TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_admin (id INTEGER PRIMARY KEY, password_hash TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_login_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
+    query("""CREATE TABLE IF NOT EXISTS zig_tenants (id TEXT PRIMARY KEY, name TEXT NOT NULL, username TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL, domain TEXT NOT NULL UNIQUE COLLATE NOCASE, port INTEGER NOT NULL, plan TEXT NOT NULL CHECK(plan IN ('fixed','life')), starts TEXT NOT NULL, ends TEXT, enabled INTEGER NOT NULL DEFAULT 1, CHECK((plan='life' AND ends IS NULL) OR (plan='fixed' AND ends IS NOT NULL)))""")
+    query("CREATE TABLE IF NOT EXISTS zig_tenant_audit (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, action TEXT NOT NULL, created TEXT NOT NULL)")
 
 _initialized = False
 @app.before_request
@@ -82,6 +84,8 @@ def protect_routes():
     global _initialized
     if os.getenv("VERCEL") and not cloud_ready():
         return Response("ZIGTech setup pending: configure Turso.",503)
+    if (os.getenv("VERCEL") or os.getenv("ZIGTECH_PRODUCTION") == "1") and len(os.getenv("ZIGTECH_SESSION_SECRET","")) < 32:
+        return Response("Configure an independent ZIGTECH_SESSION_SECRET (32+ characters).",503)
     secret = os.getenv("ZIGTECH_ADMIN_PASSWORD","")
     device_request = request.path.startswith("/iclock/")
     if device_request:
@@ -94,7 +98,7 @@ def protect_routes():
             return Response("Configure ZIGTECH_ADMIN_PASSWORD (8+ characters).",503)
         if request.path == "/login" and request.method == "GET":
             return None
-        if request.path != "/login" and not session.get("admin"):
+        if request.path != "/login" and not (session.get("admin") or session.get("tenant")):
             return redirect(url_for("login"))
         if request.method == "POST" and not hmac.compare_digest(str(session.get("csrf","")),str(request.form.get("csrf",""))) :
             abort(403)
@@ -123,6 +127,16 @@ def protect_routes():
         if request.args.get("SN","") not in allowed:
             abort(403)
     elif request.path != "/login":
+        if session.get("tenant") and not session.get("admin"):
+            tenant = tenant_by_id(session["tenant"])
+            if not tenant or session.get("version") != tenant_version(tenant):
+                session.clear()
+                return redirect(url_for("login"))
+            # Fail closed: never expose legacy global employee/device/report routes to tenants.
+            if request.path not in ("/workspace", "/logout"):
+                if request.path == "/" and request.method == "GET": return redirect("/workspace")
+                abort(403)
+            return None
         if session.get("version") != admin_version():
             session.clear()
             return redirect(url_for("login"))
@@ -281,7 +295,8 @@ SHELL = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <form method="post"><input type="hidden" name="csrf" value="{{token}}"><label>اسم المستخدم<input name="username" autocomplete="username" required></label><label>كلمة المرور<input name="password" type="password" autocomplete="current-password" required></label><button>دخول النظام</button></form><div class="foot">Developed by naderelsayed</div></div></div>{% endif %}</body></html>"""
 NAV=[("dashboard","لوحة التحكم"),("employees","الموظفون"),("companies","الشركات"),("branches","الفروع"),("shifts","الدوام والشيفتات"),("leaves","الإجازات"),("devices","أجهزة البصمة"),("transactions","سجلات البصمة"),("reports","التقارير"),("settings","الإعدادات")]
 def shell(page,body="",logged=True):
-    return render_template_string(SHELL,style=STYLE,logged=logged,nav=NAV,page=page,title=dict(NAV).get(page,""),body=body,token=csrf())
+    nav=[("workspace","الترخيص والاتصال")] if session.get("tenant") and not session.get("admin") else NAV + [("tenants","إدارة حسابات الشركات")]
+    return render_template_string(SHELL,style=STYLE,logged=logged,nav=nav,page=page,title=dict(nav).get(page,""),body=body,token=csrf())
 
 @app.route("/login",methods=["GET","POST"])
 def login():
@@ -300,6 +315,17 @@ def login():
             session.permanent=True
             csrf()
             return redirect("/")
+        username=request.form.get("username","").strip().lower()[:120]
+        if username!="admin":
+            found=query("SELECT id,name,username,password_hash,domain,port,plan,starts,ends,enabled FROM zig_tenants WHERE username=?",(username,))
+            if found and check_password_hash(found[0][3],request.form.get("password","")[:256]):
+                tenant=found[0]
+                session.clear()
+                session["tenant"]=tenant[0]
+                session["version"]=tenant_version(tenant)
+                session.permanent=True
+                csrf()
+                return redirect("/workspace")
         flash("بيانات الدخول غير صحيحة")
     return shell("login",logged=False)
 
@@ -563,6 +589,8 @@ def monthly_xlsx():
 @app.route("/")
 def dashboard():
     page=request.args.get("page","dashboard")
+    if page=="tenants": return redirect("/admin/tenants")
+    if page=="workspace": return redirect("/workspace")
     if page not in dict(NAV): abort(404)
     day=request.args.get("date",today_sa().isoformat())
     try: date.fromisoformat(day)
@@ -616,6 +644,138 @@ def dashboard():
         body+=panel(render_template_string(FIELDS,page=page,fields=fields,token=csrf()))
     if headers: body+=panel(table(headers,rows))
     return shell(page,body)
+
+
+# Tenant provisioning is deliberately isolated from the legacy single-admin tables.
+def tenant_by_id(key):
+    rows=query("SELECT id,name,username,password_hash,domain,port,plan,starts,ends,enabled FROM zig_tenants WHERE id=?",(key,))
+    return rows[0] if rows else None
+
+def tenant_version(row):
+    return hashlib.sha256(row[3].encode()).hexdigest()
+
+def tenant_state(row):
+    now=today_sa().isoformat()
+    if not int(row[9]): return "Suspended"
+    if row[7]>now: return "Pending"
+    if row[6]=="fixed" and row[8]<now: return "Expired"
+    return "Active"
+
+def require_super_admin():
+    if not session.get("admin") or session.get("tenant"): abort(403)
+
+def audit_tenant(key,action):
+    query("INSERT INTO zig_tenant_audit(id,tenant_id,action,created) VALUES (?,?,?,?)",(secrets.token_hex(16),key,action,datetime.now(ZoneInfo("Asia/Riyadh")).isoformat()))
+
+def license_fields():
+    plan=value("plan",10)
+    if plan not in ("fixed","life"): raise ValueError("Invalid plan")
+    starts=date.fromisoformat(value("starts",10)).isoformat()
+    ends=date.fromisoformat(value("ends",10)).isoformat() if plan=="fixed" else None
+    if ends and ends<starts: raise ValueError("End date precedes start date")
+    return plan,starts,ends
+
+def domain_fields():
+    import re
+    domain=value("domain",100).lower()
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.duckdns\.org",domain): raise ValueError("Enter a registered DuckDNS hostname")
+    port=int(value("port",5))
+    if not 1<=port<=65535: raise ValueError("Invalid port")
+    return domain,port
+
+TENANT_ADMIN = """
+<section class="panel"><h2>إنشاء حساب شركة / New company</h2>
+<form class="fields" method="post" action="/admin/tenants">
+<input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="action" value="create">
+<label>اسم الشركة<input name="name" required maxlength="120"></label>
+<label>Username<input name="username" required maxlength="64" autocomplete="off"></label>
+<label>كلمة المرور المؤقتة<input type="password" name="password" minlength="12" maxlength="128" required autocomplete="new-password"></label>
+<label>DuckDNS domain<input name="domain" placeholder="company.duckdns.org" required></label>
+<label>ADMS Port<input type="number" name="port" min="1" max="65535" value="443" required></label>
+<label>الترخيص<select name="plan"><option value="life">مدى الحياة</option><option value="fixed">مدة محددة</option></select></label>
+<label>بداية الترخيص<input type="date" name="starts" value="{{today}}" required></label>
+<label>الانتهاء (للمدة المحددة)<input type="date" name="ends"></label>
+<button>إنشاء الحساب</button>
+</form><p><small>الدومين يضاف يدويًا؛ لا يتم إنشاؤه أو اختباره تلقائيًا.</small></p></section>
+<div class="cards">{% for label,n in counts %}<div class="kpi"><small>{{label}}</small><strong>{{n}}</strong></div>{% endfor %}</div>
+{% for c,state in tenants %}
+<section class="panel"><h2>{{c[1]}} · {{c[2]}} · {{state}}</h2><p dir="ltr">{{c[4]}}:{{c[5]}} | {{c[6]}} | {{c[8] or 'Lifetime'}}</p>
+<form class="fields" method="post" action="/admin/tenants"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="action" value="update"><input type="hidden" name="id" value="{{c[0]}}">
+<label>Domain<input name="domain" value="{{c[4]}}" required></label>
+<label>Port<input type="number" name="port" value="{{c[5]}}" min="1" max="65535" required></label>
+<label>Plan<select name="plan"><option value="life" {% if c[6]=='life' %}selected{% endif %}>Lifetime</option><option value="fixed" {% if c[6]=='fixed' %}selected{% endif %}>Fixed</option></select></label>
+<label>Starts<input type="date" name="starts" value="{{c[7]}}" required></label><label>Ends<input type="date" name="ends" value="{{c[8] or ''}}"></label>
+<label>Status<select name="enabled"><option value="1" {% if c[9]|int %}selected{% endif %}>Enabled</option><option value="0" {% if not c[9]|int %}selected{% endif %}>Suspended</option></select></label>
+<button>حفظ الترخيص والاتصال</button></form>
+<form class="fields" method="post" action="/admin/tenants"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="action" value="reset"><input type="hidden" name="id" value="{{c[0]}}"><label>كلمة مرور جديدة<input type="password" name="password" minlength="12" maxlength="128" required autocomplete="new-password"></label><button class="secondary">إعادة تعيين كلمة المرور</button></form></section>
+{% endfor %}
+"""
+
+@app.route("/admin/tenants",methods=["GET","POST"])
+def tenant_admin():
+    require_super_admin()
+    if request.method=="POST":
+        try:
+            action=value("action",16)
+            if action=="create":
+                import re
+                username=value("username",64).lower()
+                if username=="admin" or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{2,63}",username): raise ValueError("Invalid or reserved username")
+                name=value("name")
+                password=value("password",128)
+                if len(password)<12: raise ValueError("Password must be at least 12 characters")
+                domain,port=domain_fields()
+                plan,starts,ends=license_fields()
+                if query("SELECT 1 FROM zig_tenants WHERE username=? OR domain=?",(username,domain)): raise ValueError("Username or domain already exists")
+                key=secrets.token_hex(16)
+                query("INSERT INTO zig_tenants(id,name,username,password_hash,domain,port,plan,starts,ends,enabled) VALUES (?,?,?,?,?,?,?,?,?,1)",(key,name,username,generate_password_hash(password),domain,port,plan,starts,ends))
+                audit_tenant(key,"create")
+            elif action in ("update","reset"):
+                key=value("id",64)
+                if not tenant_by_id(key): abort(404)
+                if action=="update":
+                    domain,port=domain_fields()
+                    plan,starts,ends=license_fields()
+                    enabled=value("enabled",1)
+                    if enabled not in ("0","1"): raise ValueError("Invalid status")
+                    if query("SELECT 1 FROM zig_tenants WHERE domain=? AND id<>?",(domain,key)): raise ValueError("Domain already exists")
+                    query("UPDATE zig_tenants SET domain=?,port=?,plan=?,starts=?,ends=?,enabled=? WHERE id=?",(domain,port,plan,starts,ends,int(enabled),key))
+                else:
+                    password=value("password",128)
+                    if len(password)<12: raise ValueError("Password must be at least 12 characters")
+                    query("UPDATE zig_tenants SET password_hash=? WHERE id=?",(generate_password_hash(password),key))
+                audit_tenant(key,action)
+            else: abort(400)
+            flash("تم الحفظ")
+        except ValueError as exc: flash(str(exc))
+        except (sqlite3.IntegrityError,RuntimeError): flash("تعذر الحفظ. راجع تكرار اسم المستخدم أو الدومين.")
+        return redirect("/admin/tenants")
+    tenants=query("SELECT id,name,username,NULL,domain,port,plan,starts,ends,enabled FROM zig_tenants ORDER BY name")
+    states=[(c,tenant_state(c)) for c in tenants]
+    counts=[("الشركات",len(states)),("نشطة",sum(x[1]=="Active" for x in states)),("مدى الحياة",sum(x[0][6]=="life" for x in states)),("غير نشطة",sum(x[1]!="Active" for x in states))]
+    return shell("tenants",render_template_string(TENANT_ADMIN,token=csrf(),today=today_sa().isoformat(),tenants=states,counts=counts))
+
+TENANT_WORKSPACE = """
+<div class="cards"><div class="kpi"><small>الشركة / Company</small><strong>{{c[1]}}</strong></div><div class="kpi"><small>License status</small><strong>{{state}}</strong></div><div class="kpi"><small>License type</small><strong>{{'Lifetime' if c[6]=='life' else 'Fixed'}}</strong></div><div class="kpi"><small>Remaining days</small><strong>{{remaining}}</strong></div></div>
+<section class="panel"><h2>الترخيص / License &amp; Connection</h2><div class="table"><table><tbody>
+<tr><th>License ID</th><td>{{c[0]}}</td></tr><tr><th>Username</th><td>{{c[2]}}</td></tr><tr><th>Activated / starts</th><td>{{c[7]}}</td></tr><tr><th>Expires</th><td>{{c[8] or 'Lifetime'}}</td></tr><tr><th>ADMS Domain</th><td dir="ltr">{{c[4]}}</td></tr><tr><th>Port</th><td>{{c[5]}}</td></tr>
+</tbody></table></div>
+{% if state=='Active' %}<h2>إعداد جهاز البصمة</h2><pre id="adms-config" dir="ltr">Server Mode: ADMS
+Enable Domain Name: ON
+Server Address: {{c[4]}}
+Server Port: {{c[5]}}
+Proxy: OFF</pre><button type="button" onclick="navigator.clipboard.writeText(document.getElementById('adms-config').textContent).then(()=>this.textContent='تم النسخ').catch(()=>this.textContent='انسخ النص يدويًا')">نسخ بيانات الربط</button>
+<p><small>الدومين والبورت مخصصان من الإدارة، ولم يتم التحقق من اتصال الجهاز.</small></p>{% else %}<p class="notice">الترخيص غير نشط. تواصل مع إدارة ZIGTech.</p>{% endif %}
+<p><small>إدارة الحضور والموظفين المعزولة قيد التطوير، ولا يتم عرض البيانات القديمة المشتركة هنا.</small></p></section>
+"""
+@app.get("/workspace")
+def tenant_workspace():
+    if session.get("admin"): return redirect("/admin/tenants")
+    c=tenant_by_id(session.get("tenant",""))
+    if not c: abort(403)
+    state=tenant_state(c)
+    remaining="∞" if c[6]=="life" else max(0,(date.fromisoformat(c[8])-today_sa()).days)
+    return shell("workspace",render_template_string(TENANT_WORKSPACE,c=c,state=state,remaining=remaining))
 
 if __name__=="__main__":
     app.run(host=os.getenv("HOST","0.0.0.0"),port=int(os.getenv("PORT",8000)))

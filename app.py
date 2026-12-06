@@ -77,6 +77,11 @@ def init_db():
     query("CREATE TABLE IF NOT EXISTS zig_login_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
     query("""CREATE TABLE IF NOT EXISTS zig_tenants (id TEXT PRIMARY KEY, name TEXT NOT NULL, username TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL, domain TEXT NOT NULL UNIQUE COLLATE NOCASE, port INTEGER NOT NULL, plan TEXT NOT NULL CHECK(plan IN ('fixed','life')), starts TEXT NOT NULL, ends TEXT, enabled INTEGER NOT NULL DEFAULT 1, CHECK((plan='life' AND ends IS NULL) OR (plan='fixed' AND ends IS NOT NULL)))""")
     query("CREATE TABLE IF NOT EXISTS zig_tenant_audit (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, action TEXT NOT NULL, created TEXT NOT NULL)")
+    query("CREATE TABLE IF NOT EXISTS tenant_branches (tenant_id TEXT NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(tenant_id,code))")
+    query("CREATE TABLE IF NOT EXISTS tenant_employees (tenant_id TEXT NOT NULL, pin TEXT NOT NULL, name TEXT NOT NULL, department TEXT NOT NULL, branch TEXT NOT NULL, PRIMARY KEY(tenant_id,pin))")
+    query("CREATE TABLE IF NOT EXISTS tenant_devices (sn TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL, branch TEXT NOT NULL, last_seen TEXT, enabled INTEGER NOT NULL DEFAULT 1)")
+    query("CREATE TABLE IF NOT EXISTS tenant_punches (tenant_id TEXT NOT NULL, sn TEXT NOT NULL, pin TEXT NOT NULL, ts TEXT NOT NULL, status TEXT NOT NULL, verify TEXT NOT NULL, PRIMARY KEY(tenant_id,sn,pin,ts,status,verify))")
+    query("CREATE INDEX IF NOT EXISTS tenant_punches_report ON tenant_punches(tenant_id,ts,pin)")
 
 _initialized = False
 @app.before_request
@@ -122,6 +127,16 @@ def protect_routes():
             app.logger.error("Turso initialization failed: %s", type(exc).__name__)
             return Response("Database setup failed: schema or database response error. Check runtime logs.", 503, mimetype="text/plain")
     if device_request:
+        sn=request.args.get("SN","")
+        device=query("SELECT tenant_id,enabled FROM tenant_devices WHERE sn=?",(sn,))
+        if device:
+            tenant=tenant_by_id(device[0][0])
+            # ADMS serial and Host are routing identifiers, NOT authentication.
+            # Tenant device traffic is test-only until a secure gateway is configured.
+            if not tenant or not int(device[0][1]) or not int(tenant[9]) or request.host.split(":")[0].lower()!=tenant[4]: abort(403)
+            from flask import g
+            g.tenant_device=tenant[0]
+            return None
         allowed = {x.strip() for x in os.getenv("ZIGTECH_DEVICE_SERIALS","").split(",") if x.strip()}
         allowed.update(x[0] for x in query("SELECT sn FROM zig_devices"))
         if request.args.get("SN","") not in allowed:
@@ -133,9 +148,10 @@ def protect_routes():
                 session.clear()
                 return redirect(url_for("login"))
             # Fail closed: never expose legacy global employee/device/report routes to tenants.
-            if request.path not in ("/workspace", "/logout"):
+            if request.path not in ("/workspace", "/logout", "/workspace/manage", "/workspace/report.csv"):
                 if request.path == "/" and request.method == "GET": return redirect("/workspace")
                 abort(403)
+            if request.path not in ("/workspace", "/logout") and tenant_state(tenant)!="Active": abort(403)
             return None
         if session.get("version") != admin_version():
             session.clear()
@@ -149,6 +165,11 @@ def no_cache(response):
     return response
 
 def heartbeat(sn):
+    from flask import g
+    tenant=getattr(g,"tenant_device",None)
+    if tenant:
+        query("UPDATE tenant_devices SET last_seen=? WHERE tenant_id=? AND sn=?",(datetime.now(ZoneInfo("Asia/Riyadh")).strftime("%Y-%m-%d %H:%M:%S"),tenant,sn))
+        return
     query("INSERT INTO terminals(sn,last_seen) VALUES (?,?) ON CONFLICT(sn) DO UPDATE SET last_seen=excluded.last_seen WHERE terminals.last_seen < excluded.last_seen",
           (sn,datetime.now(ZoneInfo("Asia/Riyadh")).strftime("%Y-%m-%d %H:%M")))
 
@@ -169,9 +190,14 @@ def receive_cdata():
                 return Response("Invalid record",400)
             ts=datetime.strptime(p[1].strip(),"%Y-%m-%d %H:%M:%S").strftime("%Y-%m-%d %H:%M:%S")
             rows.append((sn,p[0].strip(),ts,p[2].strip()[:16] if len(p)>2 else "",p[3].strip()[:16] if len(p)>3 else ""))
+        from flask import g
+        tenant=getattr(g,"tenant_device",None)
         for i in range(0,len(rows),50):
             chunk=rows[i:i+50]
-            query("INSERT OR IGNORE INTO punches(sn,pin,ts,status,verify) VALUES "+",".join(["(?,?,?,?,?)"]*len(chunk)),tuple(v for row in chunk for v in row))
+            if tenant:
+                query("INSERT OR IGNORE INTO tenant_punches(tenant_id,sn,pin,ts,status,verify) VALUES "+",".join(["(?,?,?,?,?,?)"]*len(chunk)),tuple(v for row in chunk for v in (tenant,)+row))
+            else:
+                query("INSERT OR IGNORE INTO punches(sn,pin,ts,status,verify) VALUES "+",".join(["(?,?,?,?,?)"]*len(chunk)),tuple(v for row in chunk for v in row))
         return Response("OK",mimetype="text/plain")
     except ValueError:
         return Response("Invalid timestamp",400)
@@ -295,7 +321,7 @@ SHELL = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <form method="post"><input type="hidden" name="csrf" value="{{token}}"><label>اسم المستخدم<input name="username" autocomplete="username" required></label><label>كلمة المرور<input name="password" type="password" autocomplete="current-password" required></label><button>دخول النظام</button></form><div class="foot">Developed by naderelsayed</div></div></div>{% endif %}</body></html>"""
 NAV=[("dashboard","لوحة التحكم"),("employees","الموظفون"),("companies","الشركات"),("branches","الفروع"),("shifts","الدوام والشيفتات"),("leaves","الإجازات"),("devices","أجهزة البصمة"),("transactions","سجلات البصمة"),("reports","التقارير"),("settings","الإعدادات")]
 def shell(page,body="",logged=True):
-    nav=[("workspace","الترخيص والاتصال")] if session.get("tenant") and not session.get("admin") else NAV + [("tenants","إدارة حسابات الشركات")]
+    nav=[("workspace","لوحة الشركة / Workspace")] if session.get("tenant") and not session.get("admin") else NAV + [("tenants","إدارة حسابات الشركات")]
     return render_template_string(SHELL,style=STYLE,logged=logged,nav=nav,page=page,title=dict(nav).get(page,""),body=body,token=csrf())
 
 @app.route("/login",methods=["GET","POST"])
@@ -766,7 +792,7 @@ Server Address: {{c[4]}}
 Server Port: {{c[5]}}
 Proxy: OFF</pre><button type="button" onclick="navigator.clipboard.writeText(document.getElementById('adms-config').textContent).then(()=>this.textContent='تم النسخ').catch(()=>this.textContent='انسخ النص يدويًا')">نسخ بيانات الربط</button>
 <p><small>الدومين والبورت مخصصان من الإدارة، ولم يتم التحقق من اتصال الجهاز.</small></p>{% else %}<p class="notice">الترخيص غير نشط. تواصل مع إدارة ZIGTech.</p>{% endif %}
-<p><small>إدارة الحضور والموظفين المعزولة قيد التطوير، ولا يتم عرض البيانات القديمة المشتركة هنا.</small></p></section>
+</section>
 """
 @app.get("/workspace")
 def tenant_workspace():
@@ -775,7 +801,82 @@ def tenant_workspace():
     if not c: abort(403)
     state=tenant_state(c)
     remaining="∞" if c[6]=="life" else max(0,(date.fromisoformat(c[8])-today_sa()).days)
-    return shell("workspace",render_template_string(TENANT_WORKSPACE,c=c,state=state,remaining=remaining))
+    body=render_template_string(TENANT_WORKSPACE,c=c,state=state,remaining=remaining)
+    if state=="Active":
+        key=c[0]
+        branches=query("SELECT code,name FROM tenant_branches WHERE tenant_id=? ORDER BY name",(key,))
+        employees=query("SELECT pin,name,department,branch FROM tenant_employees WHERE tenant_id=? ORDER BY pin",(key,))
+        devices=query("SELECT sn,name,branch,COALESCE(last_seen,'—'),enabled FROM tenant_devices WHERE tenant_id=? ORDER BY sn",(key,))
+        day=request.args.get("date",today_sa().isoformat())
+        try: day=date.fromisoformat(day).isoformat()
+        except ValueError: abort(400)
+        rows=tenant_report(key,day)
+        body+=render_template_string(TENANT_OPERATIONS,token=csrf(),branches=branches,employees=employees,devices=devices,rows=rows,day=day,counts=[("الموظفون",len(employees)),("لديهم بصمة",sum(bool(x[3]) for x in rows)),("لا توجد بصمة",sum(not x[3] for x in rows)),("الأجهزة",len(devices))])
+    return shell("workspace",body)
+
+
+def tenant_context():
+    c=tenant_by_id(session.get("tenant",""))
+    if session.get("admin") or not c or tenant_state(c)!="Active": abort(403)
+    return c[0]
+
+def tenant_report(key,day):
+    # The tenant_id is always derived from the authenticated session, never a form.
+    from datetime import timedelta
+    end=(date.fromisoformat(day)+timedelta(days=1)).isoformat()
+    return query("""SELECT e.pin,e.name,e.branch,MIN(p.ts),MAX(p.ts)
+        FROM tenant_employees e LEFT JOIN tenant_punches p
+        ON p.tenant_id=e.tenant_id AND p.pin=e.pin AND p.ts>=? AND p.ts<?
+        WHERE e.tenant_id=? GROUP BY e.pin,e.name,e.branch ORDER BY e.pin""",(day,end,key))
+
+TENANT_OPERATIONS = """
+<div class="cards">{% for label,n in counts %}<div class="kpi"><small>{{label}}</small><strong>{{n}}</strong></div>{% endfor %}</div>
+<section class="panel"><h2>الفروع / Branches</h2><form class="fields" method="post" action="/workspace/manage"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="action" value="branch"><label>Code<input name="code" required></label><label>اسم الفرع<input name="name" required></label><button>حفظ الفرع</button></form><div class="table"><table><thead><tr><th>Code</th><th>Name</th></tr></thead><tbody>{% for b in branches %}<tr><td>{{b[0]}}</td><td>{{b[1]}}</td></tr>{% endfor %}</tbody></table></div></section>
+<section class="panel"><h2>الموظفون / Employees</h2><form class="fields" method="post" action="/workspace/manage"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="action" value="employee"><label>Employee PIN<input name="pin" required></label><label>الاسم<input name="name" required></label><label>Department<input name="department"></label><label>Branch<select name="branch" required>{% for b in branches %}<option value="{{b[0]}}">{{b[1]}}</option>{% endfor %}</select></label><button>حفظ الموظف</button></form><div class="table"><table><thead><tr><th>PIN</th><th>Name</th><th>Department</th><th>Branch</th></tr></thead><tbody>{% for e in employees %}<tr>{% for v in e %}<td>{{v}}</td>{% endfor %}</tr>{% endfor %}</tbody></table></div></section>
+<section class="panel"><h2>الأجهزة / Devices</h2><p><small>تسجيل السيريال للتجربة فقط؛ مصادقة الأجهزة والإنتاج لم تعتمد بعد.</small></p><form class="fields" method="post" action="/workspace/manage"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="action" value="device"><label>Serial number<input name="sn" required></label><label>اسم الجهاز<input name="name" required></label><label>Branch<select name="branch" required>{% for b in branches %}<option value="{{b[0]}}">{{b[1]}}</option>{% endfor %}</select></label><button>تسجيل جهاز</button></form><div class="table"><table><thead><tr><th>Serial</th><th>Name</th><th>Branch</th><th>Last seen (Riyadh)</th><th>Enabled</th></tr></thead><tbody>{% for d in devices %}<tr>{% for v in d %}<td>{{v}}</td>{% endfor %}</tr>{% endfor %}</tbody></table></div></section>
+<section class="panel"><h2>الحضور اليومي / Daily attendance</h2><form class="fields" method="get" action="/workspace"><label>Date<input type="date" name="date" value="{{day}}" required></label><button>عرض</button><a class="btn outline" href="/workspace/report.csv?date={{day}}">CSV</a></form><div class="table"><table><thead><tr><th>PIN</th><th>Name</th><th>Branch</th><th>First punch</th><th>Last punch</th></tr></thead><tbody>{% for r in rows %}<tr><td>{{r[0]}}</td><td>{{r[1]}}</td><td>{{r[2]}}</td><td>{{r[3] or '—'}}</td><td>{{r[4] if r[4]!=r[3] else '—'}}</td></tr>{% endfor %}</tbody></table></div><small>أول وآخر بصمة حسب اليوم التقويمي؛ الشيفتات الليلية لم تعتمد بعد.</small></section>
+"""
+
+@app.post("/workspace/manage")
+def tenant_manage():
+    key=tenant_context()
+    try:
+        action=value("action",16)
+        name=value("name")
+        if action=="branch":
+            code=value("code",64)
+            query("INSERT INTO tenant_branches(tenant_id,code,name) VALUES (?,?,?) ON CONFLICT(tenant_id,code) DO UPDATE SET name=excluded.name",(key,code,name))
+        elif action in ("employee","device"):
+            branch=value("branch",64)
+            if not query("SELECT 1 FROM tenant_branches WHERE tenant_id=? AND code=?",(key,branch)): raise ValueError("Invalid branch")
+            if action=="employee":
+                pin=value("pin",64)
+                dept=value("department",120,False)
+                query("INSERT INTO tenant_employees(tenant_id,pin,name,department,branch) VALUES (?,?,?,?,?) ON CONFLICT(tenant_id,pin) DO UPDATE SET name=excluded.name,department=excluded.department,branch=excluded.branch",(key,pin,name,dept,branch))
+            else:
+                sn=value("sn",100)
+                # Do not let a client claim existing legacy devices.
+                if query("SELECT 1 FROM zig_devices WHERE sn=?",(sn,)) or sn in {x.strip() for x in os.getenv("ZIGTECH_DEVICE_SERIALS","").split(",")}: raise ValueError("Serial unavailable")
+                query("INSERT INTO tenant_devices(sn,tenant_id,name,branch) VALUES (?,?,?,?) ON CONFLICT(sn) DO NOTHING",(sn,key,name,branch))
+                if not query("SELECT 1 FROM tenant_devices WHERE sn=? AND tenant_id=?",(sn,key)): raise ValueError("Serial unavailable")
+        else: abort(400)
+        flash("تم الحفظ")
+    except ValueError as exc: flash(str(exc))
+    except (sqlite3.IntegrityError,RuntimeError): flash("تعذر الحفظ")
+    return redirect("/workspace")
+
+@app.get("/workspace/report.csv")
+def tenant_csv():
+    key=tenant_context()
+    try: day=date.fromisoformat(request.args.get("date",today_sa().isoformat())).isoformat()
+    except ValueError: abort(400)
+    out=StringIO()
+    out.write("\ufeff")
+    writer=csv.writer(out)
+    writer.writerow(["PIN","Employee","Branch","First punch","Last punch"])
+    for pin,name,branch,a,b in tenant_report(key,day):
+        writer.writerow([csv_safe(x or "") for x in (pin,name,branch,a,b if b!=a else None)])
+    return Response(out.getvalue(),mimetype="text/csv",headers={"Content-Disposition":'attachment; filename="attendance-'+day+'.csv"'})
 
 if __name__=="__main__":
     app.run(host=os.getenv("HOST","0.0.0.0"),port=int(os.getenv("PORT",8000)))

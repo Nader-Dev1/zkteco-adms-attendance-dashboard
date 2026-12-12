@@ -77,6 +77,34 @@ def init_db():
     query("CREATE TABLE IF NOT EXISTS zig_company_users (username TEXT PRIMARY KEY, company_id TEXT NOT NULL, password_hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)")
     query("CREATE TABLE IF NOT EXISTS zig_company_roles (username TEXT PRIMARY KEY, role TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_company_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
+    query("""CREATE TABLE IF NOT EXISTS zig_registration_requests (
+        id TEXT PRIMARY KEY, company TEXT NOT NULL, branch TEXT NOT NULL,
+        kind TEXT NOT NULL, ident TEXT NOT NULL, name TEXT NOT NULL,
+        department TEXT NOT NULL, protocol TEXT NOT NULL)""")
+    query("""CREATE TRIGGER IF NOT EXISTS zig_register_employee_v1
+        AFTER INSERT ON zig_registration_requests WHEN NEW.kind='employee'
+        BEGIN
+          SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM zig_branch_company WHERE branch=NEW.branch AND company_id=NEW.company)
+            OR EXISTS (SELECT 1 FROM staff WHERE pin=NEW.ident)
+            OR EXISTS (SELECT 1 FROM zig_assignments WHERE pin=NEW.ident)
+            OR EXISTS (SELECT 1 FROM punches WHERE pin=NEW.ident)
+            THEN RAISE(ABORT,'Registration rejected') END;
+          INSERT INTO staff(pin,name,department) VALUES (NEW.ident,NEW.name,NEW.department);
+          INSERT INTO zig_assignments(pin,branch,shift) VALUES (NEW.ident,NEW.branch,'');
+        END""")
+    query("""CREATE TRIGGER IF NOT EXISTS zig_register_device_v1
+        AFTER INSERT ON zig_registration_requests WHEN NEW.kind='device'
+        BEGIN
+          SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM zig_branch_company WHERE branch=NEW.branch AND company_id=NEW.company)
+            OR EXISTS (SELECT 1 FROM zig_devices WHERE sn=NEW.ident)
+            OR EXISTS (SELECT 1 FROM terminals WHERE sn=NEW.ident)
+            OR EXISTS (SELECT 1 FROM punches WHERE sn=NEW.ident)
+            OR EXISTS (SELECT 1 FROM zig_device_protocol WHERE sn=NEW.ident)
+            OR EXISTS (SELECT 1 FROM zig_device_network WHERE sn=NEW.ident)
+            THEN RAISE(ABORT,'Registration rejected') END;
+          INSERT INTO zig_devices(sn,name,branch) VALUES (NEW.ident,NEW.name,NEW.branch);
+          INSERT INTO zig_device_protocol(sn,protocol) VALUES (NEW.ident,NEW.protocol);
+        END""")
     query("CREATE TABLE IF NOT EXISTS zig_admin (id INTEGER PRIMARY KEY, password_hash TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_login_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
 
@@ -751,7 +779,18 @@ def tenant_manage():
             # New records and branch reassignment remain Super Admin operations.
             ident=value("identifier",100)
             name=value("name",120)
-            if kind=="employee":
+            if kind in ("new_employee","new_device"):
+                branch=value("branch",120)
+                department=value("department",120,False) if kind=="new_employee" else ""
+                protocol=value("protocol",16) if kind=="new_device" else ""
+                if kind=="new_employee" and len(ident)>64: abort(400)
+                if kind=="new_device" and protocol not in ("ADMS","ISUP","ISAPI"): abort(400)
+                try:
+                    query("INSERT INTO zig_registration_requests VALUES (?,?,?,?,?,?,?,?)",
+                        (secrets.token_hex(16),company,branch,kind[4:],ident,name,department,protocol))
+                except (sqlite3.IntegrityError,RuntimeError):
+                    return Response("Registration rejected or storage unavailable; check identifier and branch.",409)
+            elif kind=="employee":
                 department=value("department",120,False)
                 query("""UPDATE staff SET name=?,department=? WHERE pin=? AND EXISTS
                   (SELECT 1 FROM zig_assignments a JOIN zig_branch_company b ON b.branch=a.branch
@@ -763,10 +802,11 @@ def tenant_manage():
         except ValueError:
             abort(400)
         return redirect("/company/manage")
+    branches=query("SELECT branch,display_name FROM zig_branch_company WHERE company_id=? ORDER BY display_name",(company,))
     staff=query("""SELECT s.pin,s.name,s.department,b.display_name FROM staff s
       JOIN zig_assignments a ON a.pin=s.pin JOIN zig_branch_company b ON b.branch=a.branch WHERE b.company_id=? ORDER BY s.pin""",(company,))
     devices=query("""SELECT d.sn,d.name,b.display_name FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch WHERE b.company_id=? ORDER BY d.sn""",(company,))
-    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>إدارة الموظفين والأجهزة</h1><a class="btn secondary" href="/company">رجوع</a></header><p>تعديل الأسماء والأقسام فقط. إضافة السجلات ونقل الفروع من الإدارة الرئيسية.</p><section class="panel"><h2>الموظفون</h2>{% for pin,name,department,branch in staff %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="employee"><input type="hidden" name="identifier" value="{{pin}}"><label>{{pin}} / {{branch}}<input name="name" value="{{name}}" required></label><label>القسم<input name="department" value="{{department}}"></label><button>حفظ</button></form>{% else %}<p>لا يوجد موظفون</p>{% endfor %}</section><section class="panel"><h2>الأجهزة</h2>{% for sn,name,branch in devices %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="device"><input type="hidden" name="identifier" value="{{sn}}"><label>{{sn}} / {{branch}}<input name="name" value="{{name}}" required></label><button>حفظ</button></form>{% else %}<p>لا توجد أجهزة</p>{% endfor %}</section></main></html>""",style=STYLE,token=csrf(),staff=staff,devices=devices)
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>إدارة الموظفين والأجهزة</h1><a class="btn secondary" href="/company">رجوع</a></header><p>يمكن إضافة سجلات جديدة وتعديل الأسماء والأقسام. نقل الفروع من الإدارة الرئيسية.</p><section class="panel"><h2>إضافة موظف أو جهاز</h2>{% for kind,title in [('new_employee','موظف'),('new_device','جهاز')] %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="{{kind}}"><label>رقم {{title}} / Serial<input name="identifier" required></label><label>الاسم<input name="name" required></label><label>الفرع<select name="branch" required>{% for key,label in branches %}<option value="{{key}}">{{label}}</option>{% endfor %}</select></label>{% if kind=='new_employee' %}<label>القسم<input name="department"></label>{% else %}<label>البروتوكول<select name="protocol"><option>ADMS</option><option>ISAPI</option><option>ISUP</option></select></label>{% endif %}<button>إضافة {{title}}</button></form>{% endfor %}</section><section class="panel"><h2>الموظفون</h2>{% for pin,name,department,branch in staff %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="employee"><input type="hidden" name="identifier" value="{{pin}}"><label>{{pin}} / {{branch}}<input name="name" value="{{name}}" required></label><label>القسم<input name="department" value="{{department}}"></label><button>حفظ</button></form>{% else %}<p>لا يوجد موظفون</p>{% endfor %}</section><section class="panel"><h2>الأجهزة</h2>{% for sn,name,branch in devices %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="device"><input type="hidden" name="identifier" value="{{sn}}"><label>{{sn}} / {{branch}}<input name="name" value="{{name}}" required></label><button>حفظ</button></form>{% else %}<p>لا توجد أجهزة</p>{% endfor %}</section></main></html>""",style=STYLE,token=csrf(),staff=staff,devices=devices,branches=branches)
 
 @app.get("/company/export")
 def company_export():

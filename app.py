@@ -159,6 +159,9 @@ def init_db():
     query("""INSERT OR IGNORE INTO zig_schedule_history SELECT company,pin,'0001-01-01',shift FROM zig_company_schedules""")
     query("""CREATE TABLE IF NOT EXISTS zig_company_holidays (
         company TEXT NOT NULL,day TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(company,day))""")
+    query("""CREATE TABLE IF NOT EXISTS zig_archives (
+        company TEXT NOT NULL,kind TEXT NOT NULL,ident TEXT NOT NULL,day TEXT NOT NULL,
+        PRIMARY KEY(company,kind,ident))""")
     query("CREATE TABLE IF NOT EXISTS zig_admin (id INTEGER PRIMARY KEY, password_hash TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_login_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
 
@@ -171,7 +174,7 @@ def protect_routes():
     secret = os.getenv("ZIGTECH_ADMIN_PASSWORD","")
     device_request = request.path.startswith("/iclock/")
     gateway_request = request.path in ("/api/gateway/events","/api/gateway/roster")
-    tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx","/company/manage","/company/print","/company/audit","/company/mobile","/company/alerts","/company/schedules")
+    tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx","/company/manage","/company/print","/company/audit","/company/mobile","/company/alerts","/company/schedules","/company/archives")
     mobile_request = request.path in ("/mobile/login","/mobile","/mobile/punch","/mobile/logout")
     if tenant_request or mobile_request:
         if request.method == "POST" and (not session.get("csrf") or not hmac.compare_digest(str(session["csrf"]),str(request.form.get("csrf","")))): abort(403)
@@ -216,6 +219,7 @@ def protect_routes():
         payload=request.get_json(silent=True) if request.method=="POST" else None
         sn=payload.get("serial") if isinstance(payload,dict) else request.args.get("serial","")
         if not isinstance(sn,str) or not 1<=len(sn)<=100: abort(400)
+        if device_archived(sn): abort(403)
         supplied=authorization[7:]
         keys=query("SELECT token_hash FROM zig_gateway_keys WHERE sn=?",(sn,))
         if keys:
@@ -228,6 +232,7 @@ def protect_routes():
         allowed.update(x[0] for x in query("SELECT sn FROM zig_devices"))
         if request.args.get("SN","") not in allowed:
             abort(403)
+        if device_archived(request.args["SN"]): abort(403)
         protocol = query("SELECT protocol FROM zig_device_protocol WHERE sn=?", (request.args["SN"],))
         if protocol and protocol[0][0] != "ADMS": abort(403)
     elif mobile_request:
@@ -309,7 +314,7 @@ def gateway_roster():
     if not branch: abort(403)
     rows=query("""SELECT s.pin,s.name FROM staff s JOIN zig_assignments a ON a.pin=s.pin WHERE a.branch=?
         UNION ALL SELECT s.pin,s.name FROM zig_scoped_staff s JOIN zig_branch_company b ON b.branch=s.branch AND b.company_id=s.company WHERE s.branch=? ORDER BY 1""",(branch,branch))
-    return jsonify(serial=sn,employees=[{"employee_id":pin,"name":name} for pin,name in rows])
+    return jsonify(serial=sn,employees=[{"employee_id":pin,"name":name} for pin,name in rows if not query("""SELECT 1 FROM zig_archives a JOIN zig_branch_company b ON b.company_id=a.company WHERE b.branch=? AND a.kind='employee' AND a.ident=? AND a.day<=?""",(branch,pin,today_sa().isoformat()))])
 
 @app.post("/api/gateway/events")
 def gateway_events():
@@ -371,9 +376,10 @@ def records(day, company=None):
           AND p.ts>=CASE WHEN z.ends<z.starts THEN datetime(? || ' ' || z.starts,'-4 hours') ELSE ? END
           AND p.ts<CASE WHEN z.ends<z.starts THEN datetime(? || ' ' || z.starts,'+20 hours') ELSE ? END
         WHERE (? IS NULL OR EXISTS (SELECT 1 FROM zig_branch_company b WHERE b.branch=e.branch AND b.company_id=?))
+        AND NOT EXISTS (SELECT 1 FROM zig_archives a JOIN zig_branch_company b ON b.company_id=a.company AND b.branch=e.branch WHERE a.kind='employee' AND a.ident=e.pin AND a.day<=?)
         GROUP BY e.pin,e.name,e.department,e.branch,e.shift,e.source
     )
-    SELECT pin,name,department,first,last,branch,shift,source FROM daily ORDER BY branch,pin""",(day,day,day,day+" 00:00:00",day,day+" 23:59:59~",company,company))
+    SELECT pin,name,department,first,last,branch,shift,source FROM daily ORDER BY branch,pin""",(day,day,day,day+" 00:00:00",day,day+" 23:59:59~",company,company,day))
     return [{"pin":p,"name":n,"dept":d,"time_in":a[11:] if a else "--:--","time_out":b[11:] if b and b!=a else "--:--","status":"Present" if a else "Absent","branch":branch,"shift":shift,"source":source,"first_ts":a,"last_ts":b if b!=a else None} for p,n,d,a,b,branch,shift,source in rows]
 
 @app.route("/api/report")
@@ -935,7 +941,7 @@ def company_portal():
     if not name: abort(403)
     rows=company_detail(company,day)
     devices=query("""SELECT d.sn,d.name,b.display_name,COALESCE(t.last_seen,'—') FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch LEFT JOIN terminals t ON t.sn=d.sn WHERE b.company_id=?""",(company,))
-    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>{{name}}</h1><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></header><section class="panel"><form method="get" class="fields"><input type="date" name="date" value="{{day}}"><button>عرض</button>{% if export_allowed %}<a class="btn secondary" href="/company/export?date={{day}}">CSV</a>{% endif %}</form>{% if export_allowed %}<form method="get" action="/company/monthly.xlsx" class="fields"><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><button>Excel شهري</button><button formaction="/company/print">طباعة / PDF</button></form>{% endif %}{% if export_allowed %}<a class="btn secondary" href="/company/manage">إدارة الموظفين والأجهزة</a> <a class="btn outline" href="/company/audit">سجل النشاط</a> <a class="btn outline" href="/company/mobile">الحضور بالموبايل</a> <a class="btn outline" href="/company/alerts">مركز التنبيهات</a> <a class="btn outline" href="/company/schedules">الشيفتات والإجازات</a>{% endif %}<h2>الحضور والانصراف</h2>{{report|safe}}</section><section class="panel"><h2>الأجهزة</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,export_allowed=can_export_company(),report=table(COMPANY_REPORT_HEADERS,rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال","الحالة"],[list(d)+[device_status(d[-1])] for d in devices]))
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>{{name}}</h1><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></header><section class="panel"><form method="get" class="fields"><input type="date" name="date" value="{{day}}"><button>عرض</button>{% if export_allowed %}<a class="btn secondary" href="/company/export?date={{day}}">CSV</a>{% endif %}</form>{% if export_allowed %}<form method="get" action="/company/monthly.xlsx" class="fields"><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><button>Excel شهري</button><button formaction="/company/print">طباعة / PDF</button></form>{% endif %}{% if export_allowed %}<a class="btn secondary" href="/company/manage">إدارة الموظفين والأجهزة</a> <a class="btn outline" href="/company/audit">سجل النشاط</a> <a class="btn outline" href="/company/mobile">الحضور بالموبايل</a> <a class="btn outline" href="/company/alerts">مركز التنبيهات</a> <a class="btn outline" href="/company/schedules">الشيفتات والإجازات</a> <a class="btn outline" href="/company/archives">الأرشيف</a>{% endif %}<h2>الحضور والانصراف</h2>{{report|safe}}</section><section class="panel"><h2>الأجهزة</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,export_allowed=can_export_company(),report=table(COMPANY_REPORT_HEADERS,rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال","الحالة"],[list(d)+[device_status(d[-1])] for d in devices]))
 
 @app.route("/company/manage",methods=["GET","POST"])
 def tenant_manage():
@@ -996,6 +1002,7 @@ def tenant_manage():
     return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>إدارة الموظفين والأجهزة</h1><a class="btn secondary" href="/company">رجوع</a></header><p>يمكن إضافة سجلات جديدة وتعديل الأسماء والأقسام. نقل الفروع من الإدارة الرئيسية.</p><section class="panel"><h2>إضافة موظف أو جهاز</h2>{% for kind,title in [('scoped_employee','موظف'),('new_device','جهاز')] %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="{{kind}}"><label>رقم {{title}} / Serial<input name="identifier" required></label><label>الاسم<input name="name" required></label><label>الفرع<select name="branch" required>{% for key,label in branches %}<option value="{{key}}">{{label}}</option>{% endfor %}</select></label>{% if kind=='scoped_employee' %}<label>القسم<input name="department"></label>{% else %}<label>البروتوكول<select name="protocol"><option>ADMS</option><option>ISAPI</option><option>ISUP</option></select></label>{% endif %}<button>إضافة {{title}}</button></form>{% endfor %}</section><section class="panel"><h2>الموظفون (أرقام مستقلة لكل شركة)</h2>{% for pin,name,department,branch in scoped %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="scoped_edit"><input type="hidden" name="identifier" value="{{pin}}"><label>{{pin}} / {{branch}}<input name="name" value="{{name}}" required></label><label>القسم<input name="department" value="{{department}}"></label><button>حفظ</button></form>{% endfor %}<h2>الموظفون السابقون</h2>{% for pin,name,department,branch in staff %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="employee"><input type="hidden" name="identifier" value="{{pin}}"><label>{{pin}} / {{branch}}<input name="name" value="{{name}}" required></label><label>القسم<input name="department" value="{{department}}"></label><button>حفظ</button></form>{% else %}<p>لا يوجد موظفون</p>{% endfor %}</section><section class="panel"><h2>الأجهزة</h2>{% for sn,name,branch in devices %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="device"><input type="hidden" name="identifier" value="{{sn}}"><label>{{sn}} / {{branch}}<input name="name" value="{{name}}" required></label><button>حفظ</button></form>{% else %}<p>لا توجد أجهزة</p>{% endfor %}</section></main></html>""",style=STYLE,token=csrf(),staff=staff,devices=devices,branches=branches,scoped=scoped)
 
 def mobile_employee(company,pin):
+    if query("SELECT 1 FROM zig_archives WHERE company=? AND kind='employee' AND ident=? AND day<=?",(company,pin,today_sa().isoformat())): return None
     rows=query("""SELECT s.branch,s.name FROM zig_scoped_staff s JOIN zig_branch_company b ON b.branch=s.branch AND b.company_id=s.company WHERE s.company=? AND s.pin=?
         UNION ALL SELECT a.branch,s.name FROM staff s JOIN zig_assignments a ON a.pin=s.pin JOIN zig_branch_company b ON b.branch=a.branch WHERE b.company_id=? AND s.pin=?""",(company,pin,company,pin))
     return rows[0] if len(rows)==1 else None
@@ -1189,6 +1196,33 @@ def company_alerts():
             if remaining<0: alerts.append(("اشتراك",plan,"","الاشتراك منتهي"))
             elif remaining<=14: alerts.append(("اشتراك",plan,"",str(remaining)+" يوم متبقٍ"))
     return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>{{style|safe}}</style><main><header><h1>مركز التنبيهات</h1><a class="btn secondary" href="/company">رجوع</a></header><section class="panel"><form method="get" class="fields"><label>تاريخ الحضور<input type="date" name="date" value="{{day}}" max="{{today}}"></label><button>عرض</button></form><p>تنبيهات الحضور للموظفين المعينين على شيفت فقط؛ حالة الأجهزة والاشتراك لحظية. لا يتم إرسال إشعارات خارجية.</p><h2>{{count}} تنبيه</h2>{{report|safe}}</section></main></html>""",style=STYLE,day=day,today=today_sa().isoformat(),count=len(alerts),report=table(["النوع","الموظف / الجهاز","الفرع","التفاصيل"],alerts))
+
+def device_archived(sn):
+    return bool(query("""SELECT 1 FROM zig_archives a JOIN zig_branch_company b ON b.company_id=a.company
+        JOIN zig_devices d ON d.branch=b.branch AND d.sn=a.ident WHERE a.kind='device' AND a.ident=? AND a.day<=?""",(sn,today_sa().isoformat())))
+
+@app.route("/company/archives",methods=["GET","POST"])
+def company_archives():
+    if not can_export_company(): abort(403)
+    company=session["company_id"]
+    if request.method=="POST":
+        if not subscription_open(company): abort(403)
+        try:
+            kind=value("kind",16)
+            ident=value("ident",100)
+            if kind=="employee":
+                if not mobile_employee(company,ident): abort(403)
+            elif kind=="device":
+                if not query("SELECT 1 FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch WHERE d.sn=? AND b.company_id=?",(ident,company)): abort(403)
+            else: abort(400)
+            day=(today_sa()+timedelta(days=1)).isoformat() if kind=="employee" else today_sa().isoformat()
+            result=query("INSERT INTO zig_archives VALUES (?,?,?,?) ON CONFLICT(company,kind,ident) DO NOTHING RETURNING ident",(company,kind,ident,day))
+            if not result: abort(409)
+            audit_event(company,"archive_"+kind,ident)
+        except ValueError: abort(400)
+        return redirect("/company/archives")
+    rows=query("SELECT kind,ident,day FROM zig_archives WHERE company=? ORDER BY day DESC",(company,))
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>{{style|safe}}</style><main><h1>الأرشيف</h1><a href="/company">رجوع</a><section class="panel"><p>أرشفة الموظف تبدأ غداً بتوقيت الرياض؛ إيقاف استقبال بيانات الجهاز يبدأ اليوم. لا تُحذف البيانات التاريخية. لا يمكن إلغاء الأرشفة من هذه الصفحة.</p><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><label>النوع<select name="kind"><option value="employee">موظف</option><option value="device">جهاز</option></select></label><label>الرقم / Serial<input name="ident" required></label><button>أرشفة</button></form>{{report|safe}}</section></main></html>""",style=STYLE,token=csrf(),report=table(["النوع","الرقم","تاريخ السريان"],rows))
 
 @app.get("/company/audit")
 def company_audit():

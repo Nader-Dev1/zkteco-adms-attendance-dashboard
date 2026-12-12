@@ -2,6 +2,8 @@
 import os
 import time
 import uuid
+import json
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 import requests
@@ -24,7 +26,12 @@ def sync():
     # Configure verified success codes for this firmware, e.g. 5:75.
     codes = {tuple(map(int, x.split(":"))) for x in required("HIK_SUCCESS_CODES").split(",")}
     end = datetime.now(timezone.utc)
+    checkpoint=Path(os.getenv("HIK_CHECKPOINT_FILE","hikvision-"+serial.replace("/","_").replace("\\","_")+".json"))
     start = end - timedelta(minutes=int(os.getenv("HIK_LOOKBACK_MINUTES","60")))
+    if checkpoint.exists():
+        state=json.loads(checkpoint.read_text())
+        if state["serial"] != serial: raise RuntimeError("Checkpoint serial mismatch")
+        start=min(end,datetime.fromisoformat(state["through"]))-timedelta(minutes=2)
     search_id = uuid.uuid4().hex
     pos = 0
     with requests.Session() as device, requests.Session() as cloud:
@@ -62,6 +69,9 @@ def sync():
                     headers={"Authorization":"Bearer "+token},timeout=30,allow_redirects=False)
                 if response.status_code != 200 or not response.json().get("ok"):
                     raise RuntimeError("Gateway heartbeat rejected")
+                tmp=checkpoint.with_suffix(checkpoint.suffix+".tmp")
+                tmp.write_text(json.dumps({"serial":serial,"through":end.isoformat()}))
+                tmp.replace(checkpoint)
                 return
         raise RuntimeError("Pagination limit reached")
 

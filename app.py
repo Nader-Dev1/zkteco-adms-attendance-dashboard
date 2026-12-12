@@ -164,6 +164,8 @@ def init_db():
         PRIMARY KEY(company,kind,ident))""")
     query("""CREATE TABLE IF NOT EXISTS zig_login_limits (
         scope TEXT NOT NULL,bucket INTEGER NOT NULL,count INTEGER NOT NULL,PRIMARY KEY(scope,bucket))""")
+    query("""CREATE TABLE IF NOT EXISTS zig_push_subscriptions (
+        endpoint TEXT PRIMARY KEY,company TEXT NOT NULL,pin TEXT NOT NULL,p256dh TEXT NOT NULL,auth TEXT NOT NULL)""")
     query("CREATE TABLE IF NOT EXISTS zig_admin (id INTEGER PRIMARY KEY, password_hash TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_login_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
 
@@ -171,13 +173,14 @@ _initialized = False
 @app.before_request
 def protect_routes():
     global _initialized
+    if request.path=="/mobile/sw.js" and request.method=="GET": return None
     if os.getenv("VERCEL") and not cloud_ready():
         return Response("ZIGTech setup pending: configure Turso.",503)
     secret = os.getenv("ZIGTECH_ADMIN_PASSWORD","")
     device_request = request.path.startswith("/iclock/")
     gateway_request = request.path in ("/api/gateway/events","/api/gateway/roster")
     tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx","/company/manage","/company/print","/company/audit","/company/mobile","/company/alerts","/company/schedules","/company/archives")
-    mobile_request = request.path in ("/mobile/login","/mobile","/mobile/punch","/mobile/logout")
+    mobile_request = request.path in ("/mobile/login","/mobile","/mobile/punch","/mobile/logout","/mobile/push")
     if tenant_request or mobile_request:
         if request.method == "POST" and (not session.get("csrf") or not hmac.compare_digest(str(session["csrf"]),str(request.form.get("csrf","")))): abort(403)
     elif gateway_request:
@@ -1128,7 +1131,7 @@ def mobile_home():
     history=[(ts,labels.get(kind,kind),distance) for ts,kind,distance in rows]
     return render_template_string("""<!doctype html><html lang="{{lang}}" dir="{{'rtl' if ar else 'ltr'}}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#09233e"><title>ZIGTech Attendance</title><style>{{style|safe}}
     .mobile-shell{max-width:620px;margin:auto;padding:16px}.mobile-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.mobile-hero{background:#09233e;color:white;border-radius:20px;padding:24px;margin:16px 0}.mobile-hero h1{color:white;margin:10px 0}.mobile-hero p{color:#e2e8f0}.mobile-actions{display:grid;grid-template-columns:1fr 1fr;gap:12px}.mobile-actions button{min-height:90px;border-radius:16px;font-size:16px;font-weight:bold;background:#087f5b;color:white}.mobile-actions button:last-child{background:#b45309}.mobile-actions button:disabled{opacity:.6}.mobile-footer{margin:20px 0;text-align:center}.mobile-shell .panel{border-radius:18px}.mobile-shell a{padding:8px}
-    </style><main class="mobile-shell"><header class="mobile-head"><strong>ZIGTech Attendance</strong><nav><a href="/mobile?lang=ar" lang="ar">عربي</a><a href="/mobile?lang=en" lang="en">EN</a></nav></header><section class="mobile-hero"><h1>{{t.welcome}} {{name}}</h1><p>{{t.last}}</p>{% if history_rows %}<strong>{{history_rows[0][1]}}</strong><p>{{history_rows[0][0]}}</p>{% else %}<p>{{t.empty}}</p>{% endif %}</section><section class="panel">{% for message in get_flashed_messages() %}<p role="status">{{message}}</p>{% endfor %}<p>{{t.privacy}}</p><form id="punch" method="post" action="/mobile/punch"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="lat"><input type="hidden" name="lon"><input type="hidden" name="accuracy"><input type="hidden" name="kind"><div class="mobile-actions"><button type="button" onclick="locate('in')">{{t.clockin}}</button><button type="button" onclick="locate('out')">{{t.clockout}}</button></div></form><p id="message" role="status" aria-live="polite"></p></section><section class="panel"><h2>{{t.history}}</h2>{{history|safe}}</section><form class="mobile-footer" method="post" action="/mobile/logout"><input type="hidden" name="csrf" value="{{token}}"><button>{{t.logout}}</button></form></main><script>const messages={{t|tojson}};function locate(kind){const f=document.getElementById('punch'),m=document.getElementById('message'),buttons=f.querySelectorAll('button');if(!navigator.geolocation){m.textContent=messages.error;return}buttons.forEach(b=>b.disabled=true);m.textContent=messages.locating;navigator.geolocation.getCurrentPosition(p=>{f.elements.lat.value=p.coords.latitude;f.elements.lon.value=p.coords.longitude;f.elements.accuracy.value=p.coords.accuracy;f.elements.kind.value=kind;f.submit()},()=>{m.textContent=messages.error;buttons.forEach(b=>b.disabled=false)},{enableHighAccuracy:true,maximumAge:0,timeout:15000})}</script></html>""",style=STYLE,lang=lang,ar=ar,t=t,name=employee[1],token=csrf(),history_rows=history,history=table(["التوقيت","الحركة","المسافة (م)"] if ar else ["Time","Action","Distance (m)"],history))
+    </style><main class="mobile-shell"><header class="mobile-head"><strong>ZIGTech Attendance</strong><nav><a href="/mobile?lang=ar" lang="ar">عربي</a><a href="/mobile?lang=en" lang="en">EN</a></nav></header><section class="mobile-hero"><h1>{{t.welcome}} {{name}}</h1><p>{{t.last}}</p>{% if history_rows %}<strong>{{history_rows[0][1]}}</strong><p>{{history_rows[0][0]}}</p>{% else %}<p>{{t.empty}}</p>{% endif %}</section><section class="panel">{% for message in get_flashed_messages() %}<p role="status">{{message}}</p>{% endfor %}<p>{{t.privacy}}</p><form id="punch" method="post" action="/mobile/punch"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="lat"><input type="hidden" name="lon"><input type="hidden" name="accuracy"><input type="hidden" name="kind"><div class="mobile-actions"><button type="button" onclick="locate('in')">{{t.clockin}}</button><button type="button" onclick="locate('out')">{{t.clockout}}</button></div></form><p id="message" role="status" aria-live="polite"></p></section><section class="panel">{% if vapid %}<section><button type="button" onclick="pushToggle(true)">{{"تفعيل الإشعارات" if ar else "Enable notifications"}}</button> <button type="button" onclick="pushToggle(false)">{{"إلغاء الإشعارات" if ar else "Disable notifications"}}</button><p id="push-message" role="status"></p></section>{% endif %}<h2>{{t.history}}</h2>{{history|safe}}</section><form class="mobile-footer" method="post" action="/mobile/logout"><input type="hidden" name="csrf" value="{{token}}"><button>{{t.logout}}</button></form></main><script>const messages={{t|tojson}};const vapid={{vapid|tojson}};async function pushToggle(enable){const m=document.getElementById('push-message');try{if(!('serviceWorker' in navigator)||!('PushManager' in window))throw Error();if(enable&&await Notification.requestPermission()!=='granted')throw Error();const reg=await navigator.serviceWorker.register('/mobile/sw.js');let sub=await reg.pushManager.getSubscription();if(enable&&!sub){const k=atob(vapid.replace(/-/g,'+').replace(/_/g,'/')+'='.repeat((4-vapid.length%4)%4));sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:Uint8Array.from(k,c=>c.charCodeAt(0))})}if(sub){const data=sub.toJSON();const form=new URLSearchParams({csrf:{{token|tojson}},action:enable?'add':'remove',endpoint:sub.endpoint,p256dh:data.keys.p256dh,auth:data.keys.auth});const res=await fetch('/mobile/push',{method:'POST',body:form});if(!res.ok)throw Error();if(!enable)await sub.unsubscribe()}m.textContent=enable?{{("تم تفعيل الإشعارات" if ar else "Notifications enabled")|tojson}}:{{("تم إلغاء الإشعارات" if ar else "Notifications disabled")|tojson}}}catch(e){m.textContent={{("تعذر تغيير الإشعارات" if ar else "Unable to change notifications")|tojson}}}}function locate(kind){const f=document.getElementById('punch'),m=document.getElementById('message'),buttons=f.querySelectorAll('button');if(!navigator.geolocation){m.textContent=messages.error;return}buttons.forEach(b=>b.disabled=true);m.textContent=messages.locating;navigator.geolocation.getCurrentPosition(p=>{f.elements.lat.value=p.coords.latitude;f.elements.lon.value=p.coords.longitude;f.elements.accuracy.value=p.coords.accuracy;f.elements.kind.value=kind;f.submit()},()=>{m.textContent=messages.error;buttons.forEach(b=>b.disabled=false)},{enableHighAccuracy:true,maximumAge:0,timeout:15000})}</script></html>""",style=STYLE,vapid=os.getenv("ZIGTECH_VAPID_PUBLIC_KEY",""),lang=lang,ar=ar,t=t,name=employee[1],token=csrf(),history_rows=history,history=table(["التوقيت","الحركة","المسافة (م)"] if ar else ["Time","Action","Distance (m)"],history))
 
 @app.post("/mobile/punch")
 def mobile_punch():
@@ -1157,6 +1160,31 @@ def mobile_punch():
     if not result: return mobile_notice("انتظر دقيقة قبل تسجيل حركة أخرى","Please wait before recording another punch",409)
     flash("تم تسجيل الحركة بنجاح" if mobile_language()=="ar" else "Punch recorded successfully")
     return redirect("/mobile")
+
+@app.get("/mobile/sw.js")
+def mobile_worker():
+    return Response("""self.addEventListener('push',event=>{event.waitUntil(self.registration.showNotification('ZIGTech Attendance',{body:'Open ZIGTech to check your attendance reminders.',tag:'zigtech-reminder'}))});self.addEventListener('notificationclick',event=>{event.notification.close();event.waitUntil(clients.openWindow('/mobile'))});""",mimetype="application/javascript")
+
+@app.post("/mobile/push")
+def mobile_push():
+    company,pin=session["mobile_company"],session["mobile_pin"]
+    if not mobile_employee(company,pin): abort(403)
+    endpoint=request.form.get("endpoint","")
+    if not endpoint or len(endpoint)>2048: abort(400)
+    if request.form.get("action")=="remove":
+        query("DELETE FROM zig_push_subscriptions WHERE endpoint=? AND company=? AND pin=?",(endpoint,company,pin))
+        return jsonify(ok=True)
+    if not os.getenv("ZIGTECH_VAPID_PUBLIC_KEY"): abort(503)
+    try:
+        parsed=urlsplit(endpoint)
+        allowed=("fcm.googleapis.com","updates.push.services.mozilla.com","web.push.apple.com")
+        if parsed.scheme!="https" or parsed.username or parsed.password or parsed.port not in (None,443) or parsed.hostname not in allowed: raise ValueError()
+        keys=[request.form.get(k,"") for k in ("p256dh","auth")]
+        raw=[base64.urlsafe_b64decode(k+"="*(-len(k)%4)) for k in keys if len(k)<=100]
+        if len(raw)!=2 or len(raw[0])!=65 or raw[0][0]!=4 or len(raw[1])!=16: raise ValueError()
+    except (ValueError,TypeError): abort(400)
+    query("INSERT INTO zig_push_subscriptions VALUES (?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET company=excluded.company,pin=excluded.pin,p256dh=excluded.p256dh,auth=excluded.auth",(endpoint,company,pin,*keys))
+    return jsonify(ok=True)
 
 @app.post("/mobile/logout")
 def mobile_logout():

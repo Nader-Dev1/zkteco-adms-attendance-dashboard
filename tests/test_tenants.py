@@ -24,6 +24,7 @@ class TenantTests(unittest.TestCase):
             service.query("INSERT INTO punches VALUES (?,?,?,?,?)",(sn,pin,"2026-12-12 09:00:00","",""))
         service.query("INSERT INTO punches VALUES (?,?,?,?,?)",("DB","EA","2026-12-12 08:00:00","",""))
         service.query("INSERT INTO zig_company_users VALUES (?,?,?,1)",("usera","A",generate_password_hash("password-test-123")))
+        service.query("INSERT INTO zig_company_roles VALUES (?,?)",("usera","manager"))
         self.client=service.app.test_client()
     def tearDown(self):
         service.DB_PATH=self.old
@@ -45,6 +46,20 @@ class TenantTests(unittest.TestCase):
         self.assertNotIn(b"Employee EB",result.data)
         self.assertEqual(self.client.get("/admin/company-users").status_code,302)
         self.assertEqual(self.client.get("/api/report").status_code,302)
+    def test_viewer_cannot_export(self):
+        self.login()
+        service.query("UPDATE zig_company_roles SET role=? WHERE username=?",("viewer","usera"))
+        self.assertEqual(self.client.get("/company/export").status_code,403)
+        self.assertEqual(self.client.get("/company/monthly.xlsx").status_code,403)
+    def test_monthly(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+        self.login()
+        result=self.client.get("/company/monthly.xlsx?month=2026-12&company=B")
+        self.assertEqual(result.status_code,200)
+        rows=list(load_workbook(BytesIO(result.data)).active.values)
+        self.assertEqual(len(rows),32)
+        self.assertTrue(all(row[1]=="EA" for row in rows[1:]))
     def test_disabled_account(self):
         self.login()
         service.query("UPDATE zig_company_users SET active=0 WHERE username=?",("usera",))

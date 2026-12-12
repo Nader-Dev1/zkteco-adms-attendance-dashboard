@@ -85,7 +85,13 @@ def protect_routes():
         return Response("ZIGTech setup pending: configure Turso.",503)
     secret = os.getenv("ZIGTECH_ADMIN_PASSWORD","")
     device_request = request.path.startswith("/iclock/")
-    if device_request:
+    gateway_request = request.path == "/api/gateway/events"
+    if gateway_request:
+        key = os.getenv("ZIGTECH_GATEWAY_TOKEN", "")
+        if len(key) < 32: abort(503)
+        if not hmac.compare_digest(request.headers.get("Authorization", "").encode(), ("Bearer "+key).encode()): abort(403)
+        if os.getenv("VERCEL") and not request.is_secure and request.headers.get("X-Forwarded-Proto") != "https": abort(403)
+    elif device_request:
         if os.getenv("ZIGTECH_DEVICE_TEST_MODE") != "1":
             abort(503)
         if os.getenv("VERCEL") and not request.is_secure and request.headers.get("X-Forwarded-Proto") != "https":
@@ -125,7 +131,7 @@ def protect_routes():
             abort(403)
         protocol = query("SELECT protocol FROM zig_device_protocol WHERE sn=?", (request.args["SN"],))
         if protocol and protocol[0][0] != "ADMS": abort(403)
-    elif request.path != "/login":
+    elif not gateway_request and request.path != "/login":
         if session.get("version") != admin_version():
             session.clear()
             return redirect(url_for("login"))
@@ -171,6 +177,36 @@ def receive_cdata():
 def get_request():
     heartbeat(request.args["SN"])
     return Response("OK",mimetype="text/plain")
+
+@app.post("/api/gateway/events")
+def gateway_events():
+    # Trusted gateway contract; this is not a native ISUP listener.
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict): abort(400)
+    sn = payload.get("serial")
+    events = payload.get("events")
+    if not isinstance(sn, str) or not 1 <= len(sn) <= 100 or not isinstance(events, list) or len(events) > 100: abort(400)
+    device = query("SELECT p.protocol,d.branch FROM zig_devices d JOIN zig_device_protocol p ON p.sn=d.sn WHERE d.sn=?", (sn,))
+    if not device or device[0][0] not in ("ISUP","ISAPI"): abort(403)
+    rows = []
+    try:
+        for event in events:
+            if not isinstance(event, dict): abort(400)
+            pin = event.get("employee_id")
+            stamp = event.get("timestamp")
+            if not isinstance(pin,str) or not 1 <= len(pin) <= 64 or not isinstance(stamp,str): abort(400)
+            dt = datetime.fromisoformat(stamp.replace("Z","+00:00"))
+            if dt.tzinfo is None: abort(400)
+            ts = dt.astimezone(ZoneInfo("Asia/Riyadh")).strftime("%Y-%m-%d %H:%M:%S")
+            if not query("SELECT 1 FROM zig_assignments WHERE pin=? AND branch=?", (pin,device[0][1])): abort(400)
+            rows.append((sn,pin,ts,"","HIKVISION"))
+    except (ValueError,OverflowError):
+        abort(400)
+    for i in range(0,len(rows),50):
+        chunk=rows[i:i+50]
+        query("INSERT OR IGNORE INTO punches(sn,pin,ts,status,verify) VALUES "+",".join(["(?,?,?,?,?)"]*len(chunk)),tuple(v for row in chunk for v in row))
+    heartbeat(sn)
+    return jsonify(ok=True, processed=len(rows))
 
 @app.route("/api/devices")
 def devices():
@@ -606,7 +642,7 @@ def dashboard():
         fields=[("sn","Serial Number","text",[]),("name","اسم الجهاز","text",[]),("branch","الفرع","select",branches),("protocol","Protocol / البروتوكول","select",["ADMS","ISUP","ISAPI"]),("ip","IP Address","text",[]),("port","Port","number",[])]
         headers=["السيريال","الاسم","الفرع","البروتوكول","IP Address","Port","آخر اتصال (الرياض)"]
         rows=query("SELECT d.sn,d.name,d.branch,COALESCE(p.protocol,'ADMS'),COALESCE(n.ip,''),COALESCE(n.port,''),COALESCE(t.last_seen,'لم يتصل') FROM zig_devices d LEFT JOIN terminals t ON d.sn=t.sn LEFT JOIN zig_device_network n ON d.sn=n.sn LEFT JOIN zig_device_protocol p ON d.sn=p.sn")
-        body=panel("Hikvision ISUP / ISAPI: تسجيل مبدئي فقط؛ يتطلب بوابة اتصال خارجية لم تنفذ بعد. ADMS: استخدم عنوان الاستضافة والمنفذ 443 إذا كان الجهاز يدعم HTTPS. التسجيل متاح بدون حد ترخيص برمجي؛ استقبال البيانات في وضع الاختبار فقط حتى اعتماد مصادقة الأجهزة.")
+        body=panel("Hikvision ISUP / ISAPI: واجهة استقبال البوابة متاحة؛ يلزم تشغيل واختبار موصل الجهاز الخارجي. ADMS: استخدم عنوان الاستضافة والمنفذ 443 إذا كان الجهاز يدعم HTTPS. التسجيل متاح بدون حد ترخيص برمجي؛ استقبال البيانات في وضع الاختبار فقط حتى اعتماد مصادقة الأجهزة.")
     elif page=="transactions":
         branch_filter=request.args.get("branch","")
         body=panel(render_template_string("""<form method="get" class="fields"><input type="hidden" name="page" value="transactions"><label>التاريخ<input type="date" name="date" value="{{day}}"></label><label>الفرع<select name="branch"><option value="">جميع الفروع</option>{% for b in branches %}<option value="{{b}}" {% if b==branch_filter %}selected{% endif %}>{{b}}</option>{% endfor %}</select></label><button>عرض الحركات</button></form><small>أحدث 1000 حركة في التاريخ المحدد</small>""",day=day,branches=branches,branch_filter=branch_filter))

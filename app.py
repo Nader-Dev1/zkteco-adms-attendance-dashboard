@@ -129,6 +129,7 @@ def init_db():
         (NEW.kind='device' AND q.max_devices>0 AND q.max_devices <=
         (SELECT COUNT(*) FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch WHERE b.company_id=NEW.company))))
         BEGIN SELECT RAISE(ABORT,'Registration quota or subscription'); END""")
+    query("CREATE TABLE IF NOT EXISTS zig_gateway_keys (sn TEXT PRIMARY KEY, token_hash TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_admin (id INTEGER PRIMARY KEY, password_hash TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_login_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
 
@@ -140,14 +141,13 @@ def protect_routes():
         return Response("ZIGTech setup pending: configure Turso.",503)
     secret = os.getenv("ZIGTECH_ADMIN_PASSWORD","")
     device_request = request.path.startswith("/iclock/")
-    gateway_request = request.path == "/api/gateway/events"
+    gateway_request = request.path in ("/api/gateway/events","/api/gateway/roster")
     tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx","/company/manage","/company/print")
     if tenant_request:
         if request.method == "POST" and (not session.get("csrf") or not hmac.compare_digest(str(session["csrf"]),str(request.form.get("csrf","")))): abort(403)
     elif gateway_request:
-        key = os.getenv("ZIGTECH_GATEWAY_TOKEN", "")
-        if len(key) < 32: abort(503)
-        if not hmac.compare_digest(request.headers.get("Authorization", "").encode(), ("Bearer "+key).encode()): abort(403)
+        authorization=request.headers.get("Authorization","")
+        if not authorization.startswith("Bearer ") or len(authorization)>512: abort(403)
         if os.getenv("VERCEL") and not request.is_secure and request.headers.get("X-Forwarded-Proto") != "https": abort(403)
     elif device_request:
         if os.getenv("ZIGTECH_DEVICE_TEST_MODE") != "1":
@@ -182,7 +182,18 @@ def protect_routes():
         except Exception as exc:
             app.logger.error("Turso initialization failed: %s", type(exc).__name__)
             return Response("Database setup failed: schema or database response error. Check runtime logs.", 503, mimetype="text/plain")
-    if device_request:
+    if gateway_request:
+        payload=request.get_json(silent=True) if request.method=="POST" else None
+        sn=payload.get("serial") if isinstance(payload,dict) else request.args.get("serial","")
+        if not isinstance(sn,str) or not 1<=len(sn)<=100: abort(400)
+        supplied=authorization[7:]
+        keys=query("SELECT token_hash FROM zig_gateway_keys WHERE sn=?",(sn,))
+        if keys:
+            if not hmac.compare_digest(keys[0][0],hashlib.sha256(supplied.encode()).hexdigest()): abort(403)
+        else:
+            key=os.getenv("ZIGTECH_GATEWAY_TOKEN","")
+            if request.path=="/api/gateway/roster" or len(key)<32 or not hmac.compare_digest(supplied.encode(),key.encode()): abort(403)
+    elif device_request:
         allowed = {x.strip() for x in os.getenv("ZIGTECH_DEVICE_SERIALS","").split(",") if x.strip()}
         allowed.update(x[0] for x in query("SELECT sn FROM zig_devices"))
         if request.args.get("SN","") not in allowed:
@@ -241,6 +252,17 @@ def receive_cdata():
 def get_request():
     heartbeat(request.args["SN"])
     return Response("OK",mimetype="text/plain")
+
+@app.get("/api/gateway/roster")
+def gateway_roster():
+    sn=request.args.get("serial","")
+    device=query("SELECT d.branch FROM zig_devices d JOIN zig_device_protocol p ON p.sn=d.sn WHERE d.sn=? AND p.protocol IN ('ISAPI','ISUP')",(sn,))
+    if not device: abort(403)
+    branch=device[0][0]
+    if not branch: abort(403)
+    rows=query("""SELECT s.pin,s.name FROM staff s JOIN zig_assignments a ON a.pin=s.pin WHERE a.branch=?
+        UNION ALL SELECT s.pin,s.name FROM zig_scoped_staff s JOIN zig_branch_company b ON b.branch=s.branch AND b.company_id=s.company WHERE s.branch=? ORDER BY 1""",(branch,branch))
+    return jsonify(serial=sn,employees=[{"employee_id":pin,"name":name} for pin,name in rows])
 
 @app.post("/api/gateway/events")
 def gateway_events():
@@ -727,7 +749,7 @@ def dashboard():
         fields=[("sn","Serial Number","text",[]),("name","اسم الجهاز","text",[]),("branch","الفرع","select",branches),("protocol","Protocol / البروتوكول","select",["ADMS","ISUP","ISAPI"]),("ip","IP Address","text",[]),("port","Port","number",[])]
         headers=["السيريال","الاسم","الفرع","البروتوكول","IP Address","Port","آخر اتصال (الرياض)"]
         rows=query("SELECT d.sn,d.name,d.branch,COALESCE(p.protocol,'ADMS'),COALESCE(n.ip,''),COALESCE(n.port,''),COALESCE(t.last_seen,'لم يتصل') FROM zig_devices d LEFT JOIN terminals t ON d.sn=t.sn LEFT JOIN zig_device_network n ON d.sn=n.sn LEFT JOIN zig_device_protocol p ON d.sn=p.sn")
-        body=panel("Hikvision ISUP / ISAPI: واجهة استقبال البوابة متاحة؛ يلزم تشغيل واختبار موصل الجهاز الخارجي. ADMS: استخدم عنوان الاستضافة والمنفذ 443 إذا كان الجهاز يدعم HTTPS. التسجيل متاح بدون حد ترخيص برمجي؛ استقبال البيانات في وضع الاختبار فقط حتى اعتماد مصادقة الأجهزة.")
+        body=panel('<a class="btn secondary" href="/admin/gateway-keys">مفاتيح اتصال الأجهزة</a>')+panel("Hikvision ISUP / ISAPI: واجهة استقبال البوابة متاحة؛ يلزم تشغيل واختبار موصل الجهاز الخارجي. ADMS: استخدم عنوان الاستضافة والمنفذ 443 إذا كان الجهاز يدعم HTTPS. التسجيل متاح بدون حد ترخيص برمجي؛ استقبال البيانات في وضع الاختبار فقط حتى اعتماد مصادقة الأجهزة.")
     elif page=="transactions":
         branch_filter=request.args.get("branch","")
         body=panel(render_template_string("""<form method="get" class="fields"><input type="hidden" name="page" value="transactions"><label>التاريخ<input type="date" name="date" value="{{day}}"></label><label>الفرع<select name="branch"><option value="">جميع الفروع</option>{% for b in branches %}<option value="{{b}}" {% if b==branch_filter %}selected{% endif %}>{{b}}</option>{% endfor %}</select></label><button>عرض الحركات</button></form><small>أحدث 1000 حركة في التاريخ المحدد</small>""",day=day,branches=branches,branch_filter=branch_filter))
@@ -743,6 +765,18 @@ def dashboard():
 def subscription_open(company):
     rows=query("SELECT active,expires FROM zig_subscriptions WHERE company=?",(company,))
     return not rows or (int(rows[0][0])==1 and (not rows[0][1] or rows[0][1]>=today_sa().isoformat()))
+
+@app.route("/admin/gateway-keys",methods=["GET","POST"])
+def gateway_keys():
+    token=""
+    if request.method=="POST":
+        sn=value("serial",100)
+        if not query("SELECT 1 FROM zig_devices d JOIN zig_device_protocol p ON p.sn=d.sn WHERE d.sn=? AND p.protocol IN ('ISAPI','ISUP')",(sn,)): abort(400)
+        token=secrets.token_urlsafe(48)
+        query("INSERT INTO zig_gateway_keys VALUES (?,?) ON CONFLICT(sn) DO UPDATE SET token_hash=excluded.token_hash",(sn,hashlib.sha256(token.encode()).hexdigest()))
+    rows=query("SELECT d.sn,d.name,CASE WHEN k.sn IS NULL THEN 'Not set' ELSE 'Configured' END FROM zig_devices d JOIN zig_device_protocol p ON p.sn=d.sn LEFT JOIN zig_gateway_keys k ON k.sn=d.sn WHERE p.protocol IN ('ISAPI','ISUP')")
+    form=render_template_string("""{% if new_key %}<p>انسخ المفتاح الآن، لن يظهر مرة أخرى. إصدار مفتاح جديد يلغي السابق.</p><code>{{new_key}}</code>{% endif %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{csrf}}"><label>الجهاز<select name="serial" required>{% for sn,name,status in rows %}<option value="{{sn}}">{{name}} / {{sn}}</option>{% endfor %}</select></label><button>إصدار / تغيير المفتاح</button></form>""",new_key=token,csrf=csrf(),rows=rows)
+    return shell("devices",panel(form)+panel(table(["Serial","Device","Key"],rows)))
 
 @app.route("/admin/subscriptions",methods=["GET","POST"])
 def subscriptions():

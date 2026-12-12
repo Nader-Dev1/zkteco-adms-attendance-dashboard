@@ -339,13 +339,16 @@ def records(day, company=None):
         FROM staff s LEFT JOIN zig_assignments a ON a.pin=s.pin
         UNION ALL SELECT s.pin,s.name,s.department,s.branch,'','scoped'
         FROM zig_scoped_staff s JOIN zig_branch_company b ON b.branch=s.branch AND b.company_id=s.company
+    ), events AS (
+        SELECT p.pin,p.ts,d.branch FROM punches p JOIN zig_devices d ON d.sn=p.sn
+        UNION ALL SELECT m.pin,m.ts,m.branch FROM zig_mobile_events m
+        JOIN zig_branch_company b ON b.branch=m.branch AND b.company_id=m.company
     ), daily AS (
         SELECT e.pin,e.name,e.department,e.branch,e.shift,e.source,MIN(p.ts) first,MAX(p.ts) last
         FROM employees e LEFT JOIN zig_shifts z ON z.name=e.shift
-        LEFT JOIN punches p ON p.pin=e.pin
+        LEFT JOIN events p ON p.pin=e.pin AND p.branch=e.branch AND e.branch<>''
           AND p.ts>=CASE WHEN z.ends<z.starts THEN datetime(? || ' ' || z.starts,'-4 hours') ELSE ? END
           AND p.ts<CASE WHEN z.ends<z.starts THEN datetime(? || ' ' || z.starts,'+20 hours') ELSE ? END
-          AND EXISTS (SELECT 1 FROM zig_devices d WHERE d.sn=p.sn AND d.branch=e.branch AND e.branch<>'')
         WHERE (? IS NULL OR EXISTS (SELECT 1 FROM zig_branch_company b WHERE b.branch=e.branch AND b.company_id=?))
         GROUP BY e.pin,e.name,e.department,e.branch,e.shift,e.source
     )
@@ -628,12 +631,11 @@ def monthly_xlsx():
     if not branch or not query("SELECT 1 FROM zig_branches WHERE name=?",(branch,)):
         return Response("Select a valid branch first.",400)
     employees=query("""SELECT s.pin,s.name,s.department FROM staff s JOIN zig_assignments a ON a.pin=s.pin WHERE a.branch=? UNION ALL SELECT s.pin,s.name,s.department FROM zig_scoped_staff s JOIN zig_branch_company b ON b.branch=s.branch AND b.company_id=s.company WHERE s.branch=? ORDER BY 1""",(branch,branch))
-    # Scope both staff and source device to the selected branch.
-    logs=query("""SELECT p.pin,substr(p.ts,1,10),MIN(p.ts),MAX(p.ts) FROM punches p
-       JOIN zig_devices d ON p.sn=d.sn
-       WHERE d.branch=? AND p.ts>=? AND p.ts<? GROUP BY p.pin,substr(p.ts,1,10)""",
-       (branch,first.isoformat(),end.isoformat()))
-    lookup={(p,d):(a,b) for p,d,a,b in logs}
+    lookup={}
+    for workday in days:
+        for row in records(workday.isoformat()):
+            if row["branch"]==branch and row["first_ts"]:
+                lookup[(row["pin"],workday.isoformat())]=(row["first_ts"],row["last_ts"] or row["first_ts"])
     leaves=query("SELECT l.pin,l.starts,l.ends FROM zig_leaves l JOIN zig_assignments a ON a.pin=l.pin WHERE a.branch=? AND l.starts<? AND l.ends>=?",(branch,end.isoformat(),first.isoformat()))
     leave_map={}
     for pin,a,b in leaves:
@@ -699,7 +701,7 @@ def monthly_xlsx():
                 x.value=datetime.strptime(a,"%Y-%m-%d %H:%M:%S").time();x.number_format="hh:mm"
             if b and b!=a:
                 y.value=datetime.strptime(b,"%Y-%m-%d %H:%M:%S").time();y.number_format="hh:mm"
-                z.value="="+y.coordinate+"-"+x.coordinate
+                z.value="=MOD("+y.coordinate+"-"+x.coordinate+",1)"
                 z.number_format="[h]:mm"
                 total_refs.append(z.coordinate)
             elif a:
@@ -1059,7 +1061,12 @@ def mobile_punch():
     distance=distance_m(lat,lon,float(a),float(b))
     if distance+accuracy>int(r): return Response("Outside permitted location or insufficient GPS accuracy",403)
     ts=datetime.now(ZoneInfo("Asia/Riyadh")).strftime("%Y-%m-%d %H:%M:%S")
-    query("INSERT OR IGNORE INTO zig_mobile_events VALUES (?,?,?,?,?,?,?,?)",(secrets.token_hex(16),company,pin,branch,ts,kind,int(distance),int(accuracy)))
+    result=query("""INSERT INTO zig_mobile_events
+        SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS (
+        SELECT 1 FROM zig_mobile_events WHERE company=? AND pin=? AND ts>=datetime(?,'-60 seconds'))
+        ON CONFLICT(company,pin,ts) DO NOTHING RETURNING id""",
+        (secrets.token_hex(16),company,pin,branch,ts,kind,int(distance),int(accuracy),company,pin,ts))
+    if not result: return Response("Please wait before recording another punch",409)
     return redirect("/mobile")
 
 @app.post("/mobile/logout")

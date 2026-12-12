@@ -35,15 +35,28 @@ def enqueue(db,event,devices):
     return True
 
 def deliver(db,devices,target,http):
+    failed=False
     for cfg in devices.values():
         serial=cfg["serial"]
         rows=db.execute("SELECT id,pin,stamp FROM pending WHERE serial=? ORDER BY stamp LIMIT 100",(serial,)).fetchall()
         if not rows: continue
-        r=http.post(target+"/api/gateway/events",headers={"Authorization":"Bearer "+cfg["token"]},
-                    json={"serial":serial,"events":[{"employee_id":p,"timestamp":t} for _,p,t in rows]},
-                    timeout=30,allow_redirects=False)
-        if r.status_code==200 and r.json().get("ok"):
-            with db: db.executemany("DELETE FROM pending WHERE id=?",[(i,) for i,_,_ in rows])
+        try:
+            r=http.post(target+"/api/gateway/events",headers={"Authorization":"Bearer "+cfg["token"]},
+                        json={"serial":serial,"events":[{"employee_id":p,"timestamp":t} for _,p,t in rows]},
+                        timeout=30,allow_redirects=False)
+            if r.status_code==200 and r.json().get("ok"):
+                with db: db.executemany("DELETE FROM pending WHERE id=?",[(i,) for i,_,_ in rows])
+            else:
+                failed=True
+                print("Delivery rejected: HTTP",r.status_code,"batch size",len(rows),file=sys.stderr,flush=True)
+        except (requests.RequestException,ValueError):
+            failed=True
+            print("Delivery unavailable; queue retained",file=sys.stderr,flush=True)
+    return not failed
+
+def queue_status(db):
+    return [{"serial":serial,"pending":count,"oldest":oldest}
+            for serial,count,oldest in db.execute("SELECT serial,count(*),min(stamp) FROM pending GROUP BY serial ORDER BY serial")]
 
 def main():
     target=os.environ["ZIGTECH_URL"].rstrip("/")
@@ -57,8 +70,11 @@ def main():
     with sqlite3.connect(os.environ["ISUP_QUEUE_DB"]) as db, requests.Session() as http:
         db.execute("CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY,serial TEXT,pin TEXT,stamp TEXT)")
         # Run flush periodically using scheduler, independently of SDK callbacks.
+        if sys.argv[1:]==["status"]:
+            print(json.dumps(queue_status(db)))
+            return
         if sys.argv[1:]==["flush"]:
-            deliver(db,devices,target,http)
+            if not deliver(db,devices,target,http): sys.exit(1)
             return
         for line in sys.stdin:
             try:

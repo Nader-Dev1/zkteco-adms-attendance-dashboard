@@ -150,6 +150,13 @@ def init_db():
         company TEXT NOT NULL,pin TEXT NOT NULL,shift TEXT NOT NULL,PRIMARY KEY(company,pin))""")
     query("""CREATE TABLE IF NOT EXISTS zig_company_leaves (
         id TEXT PRIMARY KEY,company TEXT NOT NULL,pin TEXT NOT NULL,starts TEXT NOT NULL,ends TEXT NOT NULL,kind TEXT NOT NULL)""")
+    query("""CREATE TABLE IF NOT EXISTS zig_schedule_history (
+        company TEXT NOT NULL,pin TEXT NOT NULL,effective TEXT NOT NULL,shift TEXT NOT NULL,
+        PRIMARY KEY(company,pin,effective))""")
+    query("""CREATE TABLE IF NOT EXISTS zig_shift_versions (
+        id TEXT PRIMARY KEY,company TEXT NOT NULL,name TEXT NOT NULL,starts TEXT NOT NULL,ends TEXT NOT NULL)""")
+    query("""INSERT OR IGNORE INTO zig_shift_versions SELECT id,company,name,starts,ends FROM zig_company_shifts""")
+    query("""INSERT OR IGNORE INTO zig_schedule_history SELECT company,pin,'0001-01-01',shift FROM zig_company_schedules""")
     query("CREATE TABLE IF NOT EXISTS zig_admin (id INTEGER PRIMARY KEY, password_hash TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_login_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
 
@@ -345,26 +352,26 @@ def records(day, company=None):
         SELECT s.pin,s.name,s.department,COALESCE(a.branch,'') branch,COALESCE(cs.id,a.shift,'') shift,'legacy' source
         FROM staff s LEFT JOIN zig_assignments a ON a.pin=s.pin
         LEFT JOIN zig_branch_company b ON b.branch=a.branch
-        LEFT JOIN zig_company_schedules sc ON sc.company=b.company_id AND sc.pin=s.pin
-        LEFT JOIN zig_company_shifts cs ON cs.id=sc.shift AND cs.company=sc.company
+        LEFT JOIN zig_schedule_history sc ON sc.company=b.company_id AND sc.pin=s.pin AND sc.effective=(SELECT MAX(h.effective) FROM zig_schedule_history h WHERE h.company=b.company_id AND h.pin=s.pin AND h.effective<=?)
+        LEFT JOIN zig_shift_versions cs ON cs.id=sc.shift AND cs.company=sc.company
         UNION ALL SELECT s.pin,s.name,s.department,s.branch,COALESCE(cs.id,''),'scoped'
         FROM zig_scoped_staff s JOIN zig_branch_company b ON b.branch=s.branch AND b.company_id=s.company
-        LEFT JOIN zig_company_schedules sc ON sc.company=s.company AND sc.pin=s.pin
-        LEFT JOIN zig_company_shifts cs ON cs.id=sc.shift AND cs.company=sc.company
+        LEFT JOIN zig_schedule_history sc ON sc.company=s.company AND sc.pin=s.pin AND sc.effective=(SELECT MAX(h.effective) FROM zig_schedule_history h WHERE h.company=s.company AND h.pin=s.pin AND h.effective<=?)
+        LEFT JOIN zig_shift_versions cs ON cs.id=sc.shift AND cs.company=sc.company
     ), events AS (
         SELECT p.pin,p.ts,d.branch FROM punches p JOIN zig_devices d ON d.sn=p.sn
         UNION ALL SELECT m.pin,m.ts,m.branch FROM zig_mobile_events m
         JOIN zig_branch_company b ON b.branch=m.branch AND b.company_id=m.company
     ), daily AS (
         SELECT e.pin,e.name,e.department,e.branch,e.shift,e.source,MIN(p.ts) first,MAX(p.ts) last
-        FROM employees e LEFT JOIN (SELECT name,starts,ends FROM zig_shifts UNION ALL SELECT id,starts,ends FROM zig_company_shifts) z ON z.name=e.shift
+        FROM employees e LEFT JOIN (SELECT name,starts,ends FROM zig_shifts UNION ALL SELECT id,starts,ends FROM zig_shift_versions) z ON z.name=e.shift
         LEFT JOIN events p ON p.pin=e.pin AND p.branch=e.branch AND e.branch<>''
           AND p.ts>=CASE WHEN z.ends<z.starts THEN datetime(? || ' ' || z.starts,'-4 hours') ELSE ? END
           AND p.ts<CASE WHEN z.ends<z.starts THEN datetime(? || ' ' || z.starts,'+20 hours') ELSE ? END
         WHERE (? IS NULL OR EXISTS (SELECT 1 FROM zig_branch_company b WHERE b.branch=e.branch AND b.company_id=?))
         GROUP BY e.pin,e.name,e.department,e.branch,e.shift,e.source
     )
-    SELECT pin,name,department,first,last,branch,shift,source FROM daily ORDER BY branch,pin""",(day,day+" 00:00:00",day,day+" 23:59:59~",company,company))
+    SELECT pin,name,department,first,last,branch,shift,source FROM daily ORDER BY branch,pin""",(day,day,day,day+" 00:00:00",day,day+" 23:59:59~",company,company))
     return [{"pin":p,"name":n,"dept":d,"time_in":a[11:] if a else "--:--","time_out":b[11:] if b and b!=a else "--:--","status":"Present" if a else "Absent","branch":branch,"shift":shift,"source":source,"first_ts":a,"last_ts":b if b!=a else None} for p,n,d,a,b,branch,shift,source in rows]
 
 @app.route("/api/report")
@@ -520,7 +527,7 @@ def shift_metrics(day, first, last, starts=None, ends=None):
 
 def report_rows(day, company=None):
     rows=records(day, company)
-    shifts={n:(a,b) for n,a,b in query("SELECT name,starts,ends FROM zig_shifts UNION ALL SELECT id,starts,ends FROM zig_company_shifts")}
+    shifts={n:(a,b) for n,a,b in query("SELECT name,starts,ends FROM zig_shifts UNION ALL SELECT id,starts,ends FROM zig_shift_versions")}
     leaves={p for (p,) in query("SELECT DISTINCT pin FROM zig_leaves WHERE starts<=? AND ends>=?",(day,day))}
     company_leaves={(c,p) for c,p in query("SELECT company,pin FROM zig_company_leaves WHERE starts<=? AND ends>=?",(day,day))}
     owners=dict(query("SELECT branch,company_id FROM zig_branch_company"))
@@ -788,7 +795,7 @@ def dashboard():
         rows=query("SELECT z.name,COALESCE(b.display_name,z.name),COALESCE(c.name_ar,'') FROM zig_branches z LEFT JOIN zig_branch_company b ON z.name=b.branch LEFT JOIN zig_companies c ON b.company_id=c.id ORDER BY z.name")
     elif page=="shifts":
         fields=[("name","اسم الشيفت","text",[]),("starts","بداية الدوام","time",[]),("ends","نهاية الدوام","time",[])]
-        headers=["الشيفت","البداية","النهاية"];rows=query("SELECT name,starts,ends FROM zig_shifts UNION ALL SELECT id,starts,ends FROM zig_company_shifts")
+        headers=["الشيفت","البداية","النهاية"];rows=query("SELECT name,starts,ends FROM zig_shifts UNION ALL SELECT id,starts,ends FROM zig_shift_versions")
     elif page=="leaves":
         fields=[("pin","رقم الموظف","select",[r[0] for r in query("SELECT pin FROM staff")]),("starts","من","date",[]),("ends","إلى","date",[]),("kind","نوع الإجازة","text",[])]
         headers=["الموظف","من","إلى","النوع"];rows=query("SELECT pin,starts,ends,kind FROM zig_leaves ORDER BY starts DESC")
@@ -1118,14 +1125,17 @@ def company_schedules():
                 name=value("name",80)
                 a,b=value("starts",5),value("ends",5)
                 if datetime.strptime(a,"%H:%M")==datetime.strptime(b,"%H:%M"): raise ValueError()
-                query("INSERT INTO zig_company_shifts VALUES (?,?,?,?,?) ON CONFLICT(company,name) DO UPDATE SET starts=excluded.starts,ends=excluded.ends",("company-shift-"+secrets.token_hex(16),company,name,a,b))
+                query("INSERT INTO zig_shift_versions VALUES (?,?,?,?,?)",("company-shift-"+secrets.token_hex(16),company,name,a,b))
             elif kind in ("assign","leave"):
                 pin=value("pin",64)
                 if not mobile_employee(company,pin): abort(403)
                 if kind=="assign":
                     shift=value("shift",100)
-                    if not query("SELECT 1 FROM zig_company_shifts WHERE id=? AND company=?",(shift,company)): abort(403)
-                    query("INSERT INTO zig_company_schedules VALUES (?,?,?) ON CONFLICT(company,pin) DO UPDATE SET shift=excluded.shift",(company,pin,shift))
+                    if not query("SELECT 1 FROM zig_shift_versions WHERE id=? AND company=?",(shift,company)): abort(403)
+                    effective=date.fromisoformat(value("effective",10)).isoformat()
+                    if effective<today_sa().isoformat(): abort(400)
+                    result=query("INSERT INTO zig_schedule_history VALUES (?,?,?,?) ON CONFLICT(company,pin,effective) DO NOTHING RETURNING pin",(company,pin,effective,shift))
+                    if not result: abort(409)
                 else:
                     a,b=value("starts",10),value("ends",10)
                     if date.fromisoformat(a)>date.fromisoformat(b): raise ValueError()
@@ -1134,10 +1144,10 @@ def company_schedules():
         except ValueError: abort(400)
         audit_event(company,kind,request.form.get("pin") or request.form.get("name",""))
         return redirect("/company/schedules")
-    shifts=query("SELECT id,name,starts,ends FROM zig_company_shifts WHERE company=? ORDER BY name",(company,))
-    assigned=query("SELECT s.pin,c.name FROM zig_company_schedules s JOIN zig_company_shifts c ON c.id=s.shift AND c.company=s.company WHERE s.company=?",(company,))
+    shifts=query("SELECT id,name,starts,ends FROM zig_shift_versions WHERE company=? ORDER BY name,starts,ends",(company,))
+    assigned=query("SELECT s.pin,c.name,s.effective,c.starts,c.ends FROM zig_schedule_history s JOIN zig_shift_versions c ON c.id=s.shift AND c.company=s.company WHERE s.company=? ORDER BY s.effective DESC",(company,))
     leaves=query("SELECT pin,starts,ends,kind FROM zig_company_leaves WHERE company=? ORDER BY starts DESC",(company,))
-    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>{{style|safe}}</style><main><h1>الشيفتات والإجازات</h1><a href="/company">رجوع</a><section class="panel"><h2>إضافة شيفت</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="shift"><label>الاسم<input name="name" required></label><label>البداية<input type="time" name="starts" required></label><label>النهاية<input type="time" name="ends" required></label><button>حفظ</button></form>{{shift_table|safe}}</section><section class="panel"><h2>تعيين شيفت</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="assign"><label>رقم الموظف<input name="pin" required></label><label>الشيفت<select name="shift">{% for id,name,a,b in shifts %}<option value="{{id}}">{{name}}</option>{% endfor %}</select></label><button>حفظ</button></form>{{assigned|safe}}</section><section class="panel"><h2>تسجيل إجازة</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="leave"><label>الموظف<input name="pin" required></label><label>من<input type="date" name="starts" required></label><label>إلى<input type="date" name="ends" required></label><label>النوع<input name="leave_kind" required></label><button>حفظ</button></form>{{leaves|safe}}</section></main></html>""",style=STYLE,token=csrf(),shifts=shifts,shift_table=table(["الشيفت","البداية","النهاية"],[x[1:] for x in shifts]),assigned=table(["الموظف","الشيفت"],assigned),leaves=table(["الموظف","من","إلى","النوع"],leaves))
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>{{style|safe}}</style><main><h1>الشيفتات والإجازات</h1><a href="/company">رجوع</a><section class="panel"><h2>إضافة شيفت</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="shift"><label>الاسم<input name="name" required></label><label>البداية<input type="time" name="starts" required></label><label>النهاية<input type="time" name="ends" required></label><button>حفظ</button></form>{{shift_table|safe}}</section><section class="panel"><h2>تعيين شيفت</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="assign"><label>رقم الموظف<input name="pin" required></label><label>الشيفت<select name="shift">{% for id,name,a,b in shifts %}<option value="{{id}}">{{name}} ({{a}}–{{b}})</option>{% endfor %}</select></label><label>تاريخ السريان<input type="date" name="effective" min="{{today}}" value="{{today}}" required></label><button>حفظ</button></form>{{assigned|safe}}</section><section class="panel"><h2>تسجيل إجازة</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="leave"><label>الموظف<input name="pin" required></label><label>من<input type="date" name="starts" required></label><label>إلى<input type="date" name="ends" required></label><label>النوع<input name="leave_kind" required></label><button>حفظ</button></form>{{leaves|safe}}</section></main></html>""",style=STYLE,token=csrf(),shifts=shifts,shift_table=table(["الشيفت","البداية","النهاية"],[x[1:] for x in shifts]),today=today_sa().isoformat(),assigned=table(["الموظف","الشيفت","تاريخ السريان","البداية","النهاية"],assigned),leaves=table(["الموظف","من","إلى","النوع"],leaves))
 
 @app.get("/company/alerts")
 def company_alerts():
@@ -1149,7 +1159,7 @@ def company_alerts():
         if parsed>today_sa(): abort(400)
     except ValueError: abort(400)
     now=datetime.now(ZoneInfo("Asia/Riyadh")).replace(tzinfo=None)
-    shifts={n:(a,b) for n,a,b in query("SELECT name,starts,ends FROM zig_shifts UNION ALL SELECT id,starts,ends FROM zig_company_shifts")}
+    shifts={n:(a,b) for n,a,b in query("SELECT name,starts,ends FROM zig_shifts UNION ALL SELECT id,starts,ends FROM zig_shift_versions")}
     alerts=attendance_alerts(day,report_rows(day,company),shifts,now)
     devices=query("""SELECT d.sn,d.name,b.display_name,t.last_seen FROM zig_devices d
         JOIN zig_branch_company b ON b.branch=d.branch

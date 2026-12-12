@@ -81,6 +81,10 @@ def init_db():
         company TEXT NOT NULL, pin TEXT NOT NULL, branch TEXT NOT NULL,
         name TEXT NOT NULL, department TEXT NOT NULL DEFAULT '',
         PRIMARY KEY(company,pin))""")
+    query("""CREATE TABLE IF NOT EXISTS zig_subscriptions (
+        company TEXT PRIMARY KEY, plan TEXT NOT NULL, expires TEXT NOT NULL,
+        max_employees INTEGER NOT NULL CHECK(max_employees>=0),
+        max_devices INTEGER NOT NULL CHECK(max_devices>=0), active INTEGER NOT NULL)""")
     query("""CREATE TABLE IF NOT EXISTS zig_registration_requests (
         id TEXT PRIMARY KEY, company TEXT NOT NULL, branch TEXT NOT NULL,
         kind TEXT NOT NULL, ident TEXT NOT NULL, name TEXT NOT NULL,
@@ -109,6 +113,22 @@ def init_db():
           INSERT INTO zig_devices(sn,name,branch) VALUES (NEW.ident,NEW.name,NEW.branch);
           INSERT INTO zig_device_protocol(sn,protocol) VALUES (NEW.ident,NEW.protocol);
         END""")
+    query("""CREATE TRIGGER IF NOT EXISTS zig_quota_scoped_v1 BEFORE INSERT ON zig_scoped_staff
+        WHEN EXISTS (SELECT 1 FROM zig_subscriptions q WHERE q.company=NEW.company AND
+        (q.active=0 OR (q.expires<>'' AND q.expires<date('now','+3 hours')) OR
+        (q.max_employees>0 AND q.max_employees <=
+        (SELECT COUNT(*) FROM zig_scoped_staff WHERE company=NEW.company)+
+        (SELECT COUNT(*) FROM zig_assignments a JOIN staff s ON s.pin=a.pin JOIN zig_branch_company b ON b.branch=a.branch WHERE b.company_id=NEW.company))))
+        BEGIN SELECT RAISE(ABORT,'Employee quota or subscription'); END""")
+    query("""CREATE TRIGGER IF NOT EXISTS zig_quota_registration_v1 BEFORE INSERT ON zig_registration_requests
+        WHEN EXISTS (SELECT 1 FROM zig_subscriptions q WHERE q.company=NEW.company AND
+        (q.active=0 OR (q.expires<>'' AND q.expires<date('now','+3 hours')) OR
+        (NEW.kind='employee' AND q.max_employees>0 AND q.max_employees <=
+        (SELECT COUNT(*) FROM zig_scoped_staff WHERE company=NEW.company)+
+        (SELECT COUNT(*) FROM zig_assignments a JOIN staff s ON s.pin=a.pin JOIN zig_branch_company b ON b.branch=a.branch WHERE b.company_id=NEW.company)) OR
+        (NEW.kind='device' AND q.max_devices>0 AND q.max_devices <=
+        (SELECT COUNT(*) FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch WHERE b.company_id=NEW.company))))
+        BEGIN SELECT RAISE(ABORT,'Registration quota or subscription'); END""")
     query("CREATE TABLE IF NOT EXISTS zig_admin (id INTEGER PRIMARY KEY, password_hash TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_login_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
 
@@ -680,7 +700,7 @@ def dashboard():
         headers=["رقم الموظف","الاسم","القسم","الفرع","الشيفت"]
         rows=query("SELECT staff.pin,name,department,COALESCE(branch,''),COALESCE(shift,'') FROM staff LEFT JOIN zig_assignments ON staff.pin=zig_assignments.pin ORDER BY staff.pin")
     elif page=="companies":
-        body=panel('<a class="btn secondary" href="/admin/company-users">حسابات الشركات / Company accounts</a> <a class="btn outline" href="/company/login">بوابة الشركات</a>')
+        body=panel('<a class="btn secondary" href="/admin/company-users">حسابات الشركات / Company accounts</a> <a class="btn secondary" href="/admin/subscriptions">الباقات والاشتراكات</a> <a class="btn outline" href="/company/login">بوابة الشركات</a>')
         fields=[("id","كود الشركة","text",[]),("name_ar","اسم الشركة بالعربية","text",[]),("name_en","Company name","text",[]),("logo","شعار الشركة (اختياري)","file",[])]
         headers=["الكود","الاسم بالعربية","English name","Logo"]
         rows=query("SELECT c.id,c.name_ar,c.name_en,CASE WHEN l.company_id IS NULL THEN '—' ELSE '✓' END FROM zig_companies c LEFT JOIN zig_company_logos l ON c.id=l.company_id ORDER BY c.id")
@@ -710,6 +730,30 @@ def dashboard():
         body+=panel(render_template_string(FIELDS,page=page,fields=fields,token=csrf()))
     if headers: body+=panel(table(headers,rows))
     return shell(page,body)
+
+def subscription_open(company):
+    rows=query("SELECT active,expires FROM zig_subscriptions WHERE company=?",(company,))
+    return not rows or (int(rows[0][0])==1 and (not rows[0][1] or rows[0][1]>=today_sa().isoformat()))
+
+@app.route("/admin/subscriptions",methods=["GET","POST"])
+def subscriptions():
+    if request.method=="POST":
+        try:
+            company=value("company",64)
+            plan=value("plan",80)
+            expires=value("expires",10,False)
+            if expires: expires=date.fromisoformat(expires).isoformat()
+            employees=int(value("employees",9)); devices=int(value("devices",9))
+            active=value("active",1)
+            if employees<0 or devices<0 or active not in ("0","1"): raise ValueError()
+            if not query("SELECT 1 FROM zig_companies WHERE id=?",(company,)): raise ValueError()
+            query("INSERT INTO zig_subscriptions VALUES (?,?,?,?,?,?) ON CONFLICT(company) DO UPDATE SET plan=excluded.plan,expires=excluded.expires,max_employees=excluded.max_employees,max_devices=excluded.max_devices,active=excluded.active",(company,plan,expires,employees,devices,int(active)))
+            flash("تم حفظ الباقة")
+        except ValueError: flash("راجع بيانات الباقة")
+        return redirect("/admin/subscriptions")
+    rows=query("""SELECT c.id,c.name_ar,COALESCE(q.plan,'Unassigned'),COALESCE(q.expires,''),q.max_employees,q.max_devices,q.active FROM zig_companies c LEFT JOIN zig_subscriptions q ON q.company=c.id ORDER BY c.id""")
+    form=render_template_string("""<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><label>الشركة<select name="company" required>{% for row in rows %}<option value="{{row[0]}}">{{row[1]}}</option>{% endfor %}</select></label><label>اسم الباقة<input name="plan" required></label><label>انتهاء الاشتراك<input type="date" name="expires"></label><label>حد الموظفين (0 بلا حد)<input name="employees" type="number" min="0" required></label><label>حد الأجهزة (0 بلا حد)<input name="devices" type="number" min="0" required></label><label>الحالة<select name="active"><option value="1">نشط</option><option value="0">موقوف</option></select></label><button>حفظ الاشتراك</button></form>""",token=csrf(),rows=rows)
+    return shell("companies",panel(form)+panel(table(["ID","الشركة","الباقة","الانتهاء","الموظفون","الأجهزة","نشط"],rows)))
 
 @app.route("/admin/company-users", methods=["GET","POST"])
 def company_users():
@@ -788,6 +832,7 @@ def tenant_manage():
     if not can_export_company(): abort(403)
     company=session["company_id"]
     if request.method=="POST":
+        if not subscription_open(company): abort(403)
         try:
             kind=value("kind",16)
             # Keep ownership and identifiers immutable in the legacy shared schema.
@@ -829,6 +874,8 @@ def tenant_manage():
             else: abort(400)
         except ValueError:
             abort(400)
+        except (sqlite3.IntegrityError,RuntimeError):
+            return Response("Registration rejected or storage unavailable; check subscription limits.",409)
         return redirect("/company/manage")
     branches=query("SELECT branch,display_name FROM zig_branch_company WHERE company_id=? ORDER BY display_name",(company,))
     staff=query("""SELECT s.pin,s.name,s.department,b.display_name FROM staff s

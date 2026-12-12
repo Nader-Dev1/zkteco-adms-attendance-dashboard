@@ -143,6 +143,13 @@ def init_db():
         ts TEXT NOT NULL,kind TEXT NOT NULL,distance INTEGER NOT NULL,accuracy INTEGER NOT NULL,
         UNIQUE(company,pin,ts))""")
     query("CREATE TABLE IF NOT EXISTS zig_mobile_attempts (bucket INTEGER PRIMARY KEY,count INTEGER NOT NULL)")
+    query("""CREATE TABLE IF NOT EXISTS zig_company_shifts (
+        id TEXT PRIMARY KEY, company TEXT NOT NULL,name TEXT NOT NULL,starts TEXT NOT NULL,ends TEXT NOT NULL,
+        UNIQUE(company,name))""")
+    query("""CREATE TABLE IF NOT EXISTS zig_company_schedules (
+        company TEXT NOT NULL,pin TEXT NOT NULL,shift TEXT NOT NULL,PRIMARY KEY(company,pin))""")
+    query("""CREATE TABLE IF NOT EXISTS zig_company_leaves (
+        id TEXT PRIMARY KEY,company TEXT NOT NULL,pin TEXT NOT NULL,starts TEXT NOT NULL,ends TEXT NOT NULL,kind TEXT NOT NULL)""")
     query("CREATE TABLE IF NOT EXISTS zig_admin (id INTEGER PRIMARY KEY, password_hash TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_login_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
 
@@ -155,7 +162,7 @@ def protect_routes():
     secret = os.getenv("ZIGTECH_ADMIN_PASSWORD","")
     device_request = request.path.startswith("/iclock/")
     gateway_request = request.path in ("/api/gateway/events","/api/gateway/roster")
-    tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx","/company/manage","/company/print","/company/audit","/company/mobile","/company/alerts")
+    tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx","/company/manage","/company/print","/company/audit","/company/mobile","/company/alerts","/company/schedules")
     mobile_request = request.path in ("/mobile/login","/mobile","/mobile/punch","/mobile/logout")
     if tenant_request or mobile_request:
         if request.method == "POST" and (not session.get("csrf") or not hmac.compare_digest(str(session["csrf"]),str(request.form.get("csrf","")))): abort(403)
@@ -335,17 +342,22 @@ def devices():
 def records(day, company=None):
     date.fromisoformat(day)
     rows=query("""WITH employees AS (
-        SELECT s.pin,s.name,s.department,COALESCE(a.branch,'') branch,COALESCE(a.shift,'') shift,'legacy' source
+        SELECT s.pin,s.name,s.department,COALESCE(a.branch,'') branch,COALESCE(cs.id,a.shift,'') shift,'legacy' source
         FROM staff s LEFT JOIN zig_assignments a ON a.pin=s.pin
-        UNION ALL SELECT s.pin,s.name,s.department,s.branch,'','scoped'
+        LEFT JOIN zig_branch_company b ON b.branch=a.branch
+        LEFT JOIN zig_company_schedules sc ON sc.company=b.company_id AND sc.pin=s.pin
+        LEFT JOIN zig_company_shifts cs ON cs.id=sc.shift AND cs.company=sc.company
+        UNION ALL SELECT s.pin,s.name,s.department,s.branch,COALESCE(cs.id,''),'scoped'
         FROM zig_scoped_staff s JOIN zig_branch_company b ON b.branch=s.branch AND b.company_id=s.company
+        LEFT JOIN zig_company_schedules sc ON sc.company=s.company AND sc.pin=s.pin
+        LEFT JOIN zig_company_shifts cs ON cs.id=sc.shift AND cs.company=sc.company
     ), events AS (
         SELECT p.pin,p.ts,d.branch FROM punches p JOIN zig_devices d ON d.sn=p.sn
         UNION ALL SELECT m.pin,m.ts,m.branch FROM zig_mobile_events m
         JOIN zig_branch_company b ON b.branch=m.branch AND b.company_id=m.company
     ), daily AS (
         SELECT e.pin,e.name,e.department,e.branch,e.shift,e.source,MIN(p.ts) first,MAX(p.ts) last
-        FROM employees e LEFT JOIN zig_shifts z ON z.name=e.shift
+        FROM employees e LEFT JOIN (SELECT name,starts,ends FROM zig_shifts UNION ALL SELECT id,starts,ends FROM zig_company_shifts) z ON z.name=e.shift
         LEFT JOIN events p ON p.pin=e.pin AND p.branch=e.branch AND e.branch<>''
           AND p.ts>=CASE WHEN z.ends<z.starts THEN datetime(? || ' ' || z.starts,'-4 hours') ELSE ? END
           AND p.ts<CASE WHEN z.ends<z.starts THEN datetime(? || ' ' || z.starts,'+20 hours') ELSE ? END
@@ -508,12 +520,14 @@ def shift_metrics(day, first, last, starts=None, ends=None):
 
 def report_rows(day, company=None):
     rows=records(day, company)
-    shifts={n:(a,b) for n,a,b in query("SELECT name,starts,ends FROM zig_shifts")}
+    shifts={n:(a,b) for n,a,b in query("SELECT name,starts,ends FROM zig_shifts UNION ALL SELECT id,starts,ends FROM zig_company_shifts")}
     leaves={p for (p,) in query("SELECT DISTINCT pin FROM zig_leaves WHERE starts<=? AND ends>=?",(day,day))}
+    company_leaves={(c,p) for c,p in query("SELECT company,pin FROM zig_company_leaves WHERE starts<=? AND ends>=?",(day,day))}
+    owners=dict(query("SELECT branch,company_id FROM zig_branch_company"))
     for r in rows:
         r.update(shift_metrics(day,r["first_ts"],r["last_ts"],*shifts.get(r["shift"],(None,None))))
         if r["first_ts"] and not r["last_ts"]: r["status"]="Missing punch"
-        if r["source"]=="legacy" and r["pin"] in leaves and r["status"]=="Absent": r["status"]="Leave"
+        if r["status"]=="Absent" and ((r["source"]=="legacy" and r["pin"] in leaves) or (owners.get(r["branch"]),r["pin"]) in company_leaves): r["status"]="Leave"
     return rows
 
 FIELDS = """<form method="post" action="/manage/{{page}}" enctype="multipart/form-data" class="fields"><input type="hidden" name="csrf" value="{{token}}">
@@ -774,7 +788,7 @@ def dashboard():
         rows=query("SELECT z.name,COALESCE(b.display_name,z.name),COALESCE(c.name_ar,'') FROM zig_branches z LEFT JOIN zig_branch_company b ON z.name=b.branch LEFT JOIN zig_companies c ON b.company_id=c.id ORDER BY z.name")
     elif page=="shifts":
         fields=[("name","اسم الشيفت","text",[]),("starts","بداية الدوام","time",[]),("ends","نهاية الدوام","time",[])]
-        headers=["الشيفت","البداية","النهاية"];rows=query("SELECT name,starts,ends FROM zig_shifts")
+        headers=["الشيفت","البداية","النهاية"];rows=query("SELECT name,starts,ends FROM zig_shifts UNION ALL SELECT id,starts,ends FROM zig_company_shifts")
     elif page=="leaves":
         fields=[("pin","رقم الموظف","select",[r[0] for r in query("SELECT pin FROM staff")]),("starts","من","date",[]),("ends","إلى","date",[]),("kind","نوع الإجازة","text",[])]
         headers=["الموظف","من","إلى","النوع"];rows=query("SELECT pin,starts,ends,kind FROM zig_leaves ORDER BY starts DESC")
@@ -910,7 +924,7 @@ def company_portal():
     if not name: abort(403)
     rows=company_detail(company,day)
     devices=query("""SELECT d.sn,d.name,b.display_name,COALESCE(t.last_seen,'—') FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch LEFT JOIN terminals t ON t.sn=d.sn WHERE b.company_id=?""",(company,))
-    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>{{name}}</h1><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></header><section class="panel"><form method="get" class="fields"><input type="date" name="date" value="{{day}}"><button>عرض</button>{% if export_allowed %}<a class="btn secondary" href="/company/export?date={{day}}">CSV</a>{% endif %}</form>{% if export_allowed %}<form method="get" action="/company/monthly.xlsx" class="fields"><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><button>Excel شهري</button><button formaction="/company/print">طباعة / PDF</button></form>{% endif %}{% if export_allowed %}<a class="btn secondary" href="/company/manage">إدارة الموظفين والأجهزة</a> <a class="btn outline" href="/company/audit">سجل النشاط</a> <a class="btn outline" href="/company/mobile">الحضور بالموبايل</a> <a class="btn outline" href="/company/alerts">مركز التنبيهات</a>{% endif %}<h2>الحضور والانصراف</h2>{{report|safe}}</section><section class="panel"><h2>الأجهزة</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,export_allowed=can_export_company(),report=table(COMPANY_REPORT_HEADERS,rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال","الحالة"],[list(d)+[device_status(d[-1])] for d in devices]))
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>{{name}}</h1><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></header><section class="panel"><form method="get" class="fields"><input type="date" name="date" value="{{day}}"><button>عرض</button>{% if export_allowed %}<a class="btn secondary" href="/company/export?date={{day}}">CSV</a>{% endif %}</form>{% if export_allowed %}<form method="get" action="/company/monthly.xlsx" class="fields"><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><button>Excel شهري</button><button formaction="/company/print">طباعة / PDF</button></form>{% endif %}{% if export_allowed %}<a class="btn secondary" href="/company/manage">إدارة الموظفين والأجهزة</a> <a class="btn outline" href="/company/audit">سجل النشاط</a> <a class="btn outline" href="/company/mobile">الحضور بالموبايل</a> <a class="btn outline" href="/company/alerts">مركز التنبيهات</a> <a class="btn outline" href="/company/schedules">الشيفتات والإجازات</a>{% endif %}<h2>الحضور والانصراف</h2>{{report|safe}}</section><section class="panel"><h2>الأجهزة</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,export_allowed=can_export_company(),report=table(COMPANY_REPORT_HEADERS,rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال","الحالة"],[list(d)+[device_status(d[-1])] for d in devices]))
 
 @app.route("/company/manage",methods=["GET","POST"])
 def tenant_manage():
@@ -1092,6 +1106,39 @@ def attendance_alerts(day,rows,shifts,now):
             alerts.append(("تأخير",target,r["branch"],r["late"]+" دقيقة"))
     return alerts
 
+@app.route("/company/schedules",methods=["GET","POST"])
+def company_schedules():
+    if not can_export_company(): abort(403)
+    company=session["company_id"]
+    if request.method=="POST":
+        if not subscription_open(company): abort(403)
+        try:
+            kind=request.form.get("kind")
+            if kind=="shift":
+                name=value("name",80)
+                a,b=value("starts",5),value("ends",5)
+                if datetime.strptime(a,"%H:%M")==datetime.strptime(b,"%H:%M"): raise ValueError()
+                query("INSERT INTO zig_company_shifts VALUES (?,?,?,?,?) ON CONFLICT(company,name) DO UPDATE SET starts=excluded.starts,ends=excluded.ends",("company-shift-"+secrets.token_hex(16),company,name,a,b))
+            elif kind in ("assign","leave"):
+                pin=value("pin",64)
+                if not mobile_employee(company,pin): abort(403)
+                if kind=="assign":
+                    shift=value("shift",100)
+                    if not query("SELECT 1 FROM zig_company_shifts WHERE id=? AND company=?",(shift,company)): abort(403)
+                    query("INSERT INTO zig_company_schedules VALUES (?,?,?) ON CONFLICT(company,pin) DO UPDATE SET shift=excluded.shift",(company,pin,shift))
+                else:
+                    a,b=value("starts",10),value("ends",10)
+                    if date.fromisoformat(a)>date.fromisoformat(b): raise ValueError()
+                    query("INSERT INTO zig_company_leaves VALUES (?,?,?,?,?,?)",(secrets.token_hex(16),company,pin,a,b,value("leave_kind",80)))
+            else: abort(400)
+        except ValueError: abort(400)
+        audit_event(company,kind,request.form.get("pin") or request.form.get("name",""))
+        return redirect("/company/schedules")
+    shifts=query("SELECT id,name,starts,ends FROM zig_company_shifts WHERE company=? ORDER BY name",(company,))
+    assigned=query("SELECT s.pin,c.name FROM zig_company_schedules s JOIN zig_company_shifts c ON c.id=s.shift AND c.company=s.company WHERE s.company=?",(company,))
+    leaves=query("SELECT pin,starts,ends,kind FROM zig_company_leaves WHERE company=? ORDER BY starts DESC",(company,))
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>{{style|safe}}</style><main><h1>الشيفتات والإجازات</h1><a href="/company">رجوع</a><section class="panel"><h2>إضافة شيفت</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="shift"><label>الاسم<input name="name" required></label><label>البداية<input type="time" name="starts" required></label><label>النهاية<input type="time" name="ends" required></label><button>حفظ</button></form>{{shift_table|safe}}</section><section class="panel"><h2>تعيين شيفت</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="assign"><label>رقم الموظف<input name="pin" required></label><label>الشيفت<select name="shift">{% for id,name,a,b in shifts %}<option value="{{id}}">{{name}}</option>{% endfor %}</select></label><button>حفظ</button></form>{{assigned|safe}}</section><section class="panel"><h2>تسجيل إجازة</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="leave"><label>الموظف<input name="pin" required></label><label>من<input type="date" name="starts" required></label><label>إلى<input type="date" name="ends" required></label><label>النوع<input name="leave_kind" required></label><button>حفظ</button></form>{{leaves|safe}}</section></main></html>""",style=STYLE,token=csrf(),shifts=shifts,shift_table=table(["الشيفت","البداية","النهاية"],[x[1:] for x in shifts]),assigned=table(["الموظف","الشيفت"],assigned),leaves=table(["الموظف","من","إلى","النوع"],leaves))
+
 @app.get("/company/alerts")
 def company_alerts():
     if not can_export_company(): abort(403)
@@ -1102,7 +1149,7 @@ def company_alerts():
         if parsed>today_sa(): abort(400)
     except ValueError: abort(400)
     now=datetime.now(ZoneInfo("Asia/Riyadh")).replace(tzinfo=None)
-    shifts={n:(a,b) for n,a,b in query("SELECT name,starts,ends FROM zig_shifts")}
+    shifts={n:(a,b) for n,a,b in query("SELECT name,starts,ends FROM zig_shifts UNION ALL SELECT id,starts,ends FROM zig_company_shifts")}
     alerts=attendance_alerts(day,report_rows(day,company),shifts,now)
     devices=query("""SELECT d.sn,d.name,b.display_name,t.last_seen FROM zig_devices d
         JOIN zig_branch_company b ON b.branch=d.branch

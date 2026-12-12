@@ -928,11 +928,18 @@ def tenant_report(company,day):
         AND EXISTS (SELECT 1 FROM zig_devices d JOIN zig_branch_company db ON db.branch=d.branch WHERE d.sn=p.sn AND db.company_id=b.company_id AND d.branch=s.branch)
       GROUP BY s.pin,s.name,b.display_name ORDER BY s.pin""",(company,company,company,day+" 00:00:00",day+" 23:59:59~"))
 
-def company_detail(company,day):
+def company_filters(company):
+    branch=request.args.get("branch","")
+    pin=request.args.get("pin","").strip()
+    if len(pin)>64: abort(400)
+    if branch and not query("SELECT 1 FROM zig_branch_company WHERE company_id=? AND branch=?",(company,branch)): abort(403)
+    return branch,pin
+
+def company_detail(company,day,branch="",pin=""):
     branches=dict(query("SELECT branch,display_name FROM zig_branch_company WHERE company_id=?",(company,)))
     return [(r["pin"],r["name"],branches[r["branch"]],r["first_ts"],r["last_ts"],
              r["hours"],r["late"],r["early"],r["overtime"],r["status"])
-            for r in report_rows(day,company) if r["branch"] in branches]
+            for r in report_rows(day,company) if r["branch"] in branches and (not branch or r["branch"]==branch) and (not pin or r["pin"]==pin)]
 
 COMPANY_REPORT_HEADERS=["رقم الموظف","الاسم","الفرع","أول بصمة","آخر بصمة","المدة","التأخير (د)","الانصراف المبكر (د)","الإضافي التقديري (د)","الحالة"]
 
@@ -947,8 +954,10 @@ def company_portal():
     except ValueError: abort(400)
     name=query("SELECT name_ar FROM zig_companies WHERE id=?",(company,))
     if not name: abort(403)
-    rows=company_detail(company,day)
-    devices=query("""SELECT d.sn,d.name,b.display_name,COALESCE(t.last_seen,'—') FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch LEFT JOIN terminals t ON t.sn=d.sn WHERE b.company_id=?""",(company,))
+    branch,pin=company_filters(company)
+    branches=query("SELECT branch,display_name FROM zig_branch_company WHERE company_id=? ORDER BY display_name",(company,))
+    rows=company_detail(company,day,branch,pin)
+    devices=query("""SELECT d.sn,d.name,b.display_name,COALESCE(t.last_seen,'—') FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch LEFT JOIN terminals t ON t.sn=d.sn WHERE b.company_id=? AND (?=\'\' OR d.branch=?)""",(company,branch,branch))
     ar=request.args.get("lang",session.get("company_lang","ar"))!="en"
     session["company_lang"]="ar" if ar else "en"
     counts={key:sum(1 for row in rows if row[-1]==key) for key in ("Present","Absent","Missing punch","Leave","Holiday")}
@@ -963,7 +972,7 @@ def company_portal():
     navigation=[("/company/manage","الموظفون والأجهزة","Employees & devices"),("/company/schedules","الشيفتات والإجازات","Shifts & leave"),("/company/mobile","الحضور بالموبايل","Mobile attendance"),("/company/alerts","مركز التنبيهات","Alerts"),("/company/archives","الأرشيف","Archive"),("/company/audit","سجل النشاط","Audit log")]
     return render_template_string("""<!doctype html><html lang="{{'ar' if ar else 'en'}}" dir="{{'rtl' if ar else 'ltr'}}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ZIGTech | {{name}}</title><style>{{style|safe}}
     .tenant-shell{max-width:1440px;margin:auto;padding:clamp(12px,3vw,32px)}.tenant-hero{background:#09233e;color:white;border-radius:18px;padding:24px;margin:12px 0 20px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}.tenant-hero h1{color:white;margin:6px 0}.tenant-hero a{color:white}.tenant-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px;margin:16px 0}.tenant-kpi{background:white;color:#09233e;border:1px solid #d7e0e8;border-radius:14px;padding:16px;border-inline-start:4px solid var(--accent)}.tenant-kpi strong{display:block;font-size:28px;margin-top:10px;color:var(--accent)}.tenant-nav{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin:16px 0}.tenant-nav a{padding:14px;border:1px solid #d7e0e8;border-radius:10px;background:#f7fafc;color:#09233e;text-decoration:none}.tenant-nav a:focus,.tenant-nav a:hover{background:#eaf0f5}.tenant-shell .panel{border-radius:16px}
-    </style><main class="tenant-shell"><header class="tenant-hero"><div><small>ZIGTech Attendance</small><h1>{{name}}</h1><span>{{"لوحة تحكم الشركة" if ar else "Company dashboard"}}</span></div><div><a href="/company?date={{day}}&lang=ar">عربي</a> | <a href="/company?date={{day}}&lang=en">EN</a><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>{{"خروج" if ar else "Sign out"}}</button></form></div></header><section class="panel"><form method="get" class="fields"><label>{{"تاريخ التقرير" if ar else "Report date"}}<input type="date" name="date" value="{{day}}" required></label><button>{{"عرض" if ar else "View"}}</button>{% if export_allowed %}<a class="btn secondary" href="/company/export?date={{day}}">CSV</a>{% endif %}</form></section><section class="tenant-kpis" aria-label="{{'ملخص الحضور' if ar else 'Attendance summary'}}">{% for label,value,color in cards %}<div class="tenant-kpi" style="--accent:{{color}}">{{label}}<strong>{{value}}</strong></div>{% endfor %}</section>{% if export_allowed %}<nav class="tenant-nav">{% for url,arabic,english in navigation %}<a href="{{url}}">{{arabic if ar else english}}</a>{% endfor %}</nav><section class="panel"><form method="get" action="/company/monthly.xlsx" class="fields"><label>{{"الشهر" if ar else "Month"}}<input type="month" name="month" value="{{day[:7]}}" required></label><button>{{"Excel شهري" if ar else "Monthly Excel"}}</button><button formaction="/company/print">{{"طباعة / PDF" if ar else "Print / PDF"}}</button></form></section>{% endif %}<section class="panel"><h2>{{"الحضور والانصراف" if ar else "Attendance records"}}</h2>{{report|safe}}</section><section class="panel"><h2>{{"الأجهزة" if ar else "Devices"}}</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,ar=ar,cards=cards,navigation=navigation,export_allowed=can_export_company(),report=table(COMPANY_REPORT_HEADERS if ar else ["Employee ID","Name","Branch","First punch","Last punch","Duration","Late (min)","Early (min)","Estimated OT (min)","Status"],rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال","الحالة"] if ar else ["Serial","Name","Branch","Last seen","Status"],device_rows))
+    </style><main class="tenant-shell"><header class="tenant-hero"><div><small>ZIGTech Attendance</small><h1>{{name}}</h1><span>{{"لوحة تحكم الشركة" if ar else "Company dashboard"}}</span></div><div><a href="{{url_for(\'company_portal\',date=day,branch=branch,pin=pin,lang=\'ar\')}}">عربي</a> | <a href="{{url_for(\'company_portal\',date=day,branch=branch,pin=pin,lang=\'en\')}}">EN</a><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>{{"خروج" if ar else "Sign out"}}</button></form></div></header><section class="panel"><form method="get" class="fields"><label>{{"تاريخ التقرير" if ar else "Report date"}}<input type="date" name="date" value="{{day}}" required></label><label>{{"الفرع" if ar else "Branch"}}<select name="branch"><option value="">{{"كل الفروع" if ar else "All branches"}}</option>{% for key,label in branches %}<option value="{{key}}" {% if key==branch %}selected{% endif %}>{{label}}</option>{% endfor %}</select></label><label>{{"رقم الموظف" if ar else "Employee ID"}}<input name="pin" value="{{pin}}" maxlength="64"></label><button>{{"عرض" if ar else "View"}}</button>{% if export_allowed %}<a class="btn secondary" href="{{url_for('company_export',date=day,branch=branch,pin=pin)}}">CSV</a>{% endif %}</form></section><section class="tenant-kpis" aria-label="{{'ملخص الحضور' if ar else 'Attendance summary'}}">{% for label,value,color in cards %}<div class="tenant-kpi" style="--accent:{{color}}">{{label}}<strong>{{value}}</strong></div>{% endfor %}</section>{% if export_allowed %}<nav class="tenant-nav">{% for url,arabic,english in navigation %}<a href="{{url}}">{{arabic if ar else english}}</a>{% endfor %}</nav><section class="panel"><form method="get" action="/company/monthly.xlsx" class="fields"><input type="hidden" name="branch" value="{{branch}}"><input type="hidden" name="pin" value="{{pin}}"><label>{{"الشهر" if ar else "Month"}}<input type="month" name="month" value="{{day[:7]}}" required></label><button>{{"Excel شهري" if ar else "Monthly Excel"}}</button><button formaction="/company/print">{{"طباعة / PDF" if ar else "Print / PDF"}}</button></form></section>{% endif %}<section class="panel"><h2>{{"الحضور والانصراف" if ar else "Attendance records"}}</h2>{{report|safe}}</section><section class="panel"><h2>{{"الأجهزة" if ar else "Devices"}}</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,ar=ar,branch=branch,pin=pin,branches=branches,cards=cards,navigation=navigation,export_allowed=can_export_company(),report=table(COMPANY_REPORT_HEADERS if ar else ["Employee ID","Name","Branch","First punch","Last punch","Duration","Late (min)","Early (min)","Estimated OT (min)","Status"],rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال","الحالة"] if ar else ["Serial","Name","Branch","Last seen","Status"],device_rows))
 
 @app.route("/company/manage",methods=["GET","POST"])
 def tenant_manage():
@@ -1289,7 +1298,8 @@ def company_export():
     out=StringIO();out.write("\\ufeff")
     writer=csv.writer(out)
     writer.writerow(COMPANY_REPORT_HEADERS)
-    for row in company_detail(session["company_id"],day):
+    branch,pin=company_filters(session["company_id"])
+    for row in company_detail(session["company_id"],day,branch,pin):
         writer.writerow([csv_safe(v if v is not None else "") for v in row])
     return Response(out.getvalue(),mimetype="text/csv",headers={"Content-Disposition":'attachment; filename="company-attendance.csv"'})
 
@@ -1305,6 +1315,7 @@ def company_monthly():
         count=calendar.monthrange(first.year,first.month)[1]
     except ValueError: abort(400)
     company=session["company_id"]
+    branch,pin=company_filters(company)
     wb=Workbook()
     ws=wb.active
     ws.title="Attendance"
@@ -1315,7 +1326,7 @@ def company_monthly():
         cell.fill=PatternFill("solid",fgColor="172554")
     for n in range(1,count+1):
         day=date(first.year,first.month,n).isoformat()
-        for row in company_detail(company,day):
+        for row in company_detail(company,day,branch,pin):
             ws.append([day]+[csv_safe(v) if v is not None else "" for v in row])
     ws.freeze_panes="A2"
     ws.auto_filter.ref=ws.dimensions
@@ -1338,10 +1349,11 @@ def company_print():
     name=query("SELECT name_ar FROM zig_companies WHERE id=?",(company,))
     if not name: abort(403)
     logos=query("SELECT png_base64 FROM zig_company_logos WHERE company_id=?",(company,))
+    filter_branch,filter_pin=company_filters(company)
     totals={}
     for n in range(1,count+1):
         day=date(first.year,first.month,n).isoformat()
-        for pin,person,branch,a,b,hours,late,early,ot,status in company_detail(company,day):
+        for pin,person,branch,a,b,hours,late,early,ot,status in company_detail(company,day,filter_branch,filter_pin):
             key=(pin,person,branch)
             v=totals.setdefault(key,[0,0,0,0,0])
             if hours!="—":

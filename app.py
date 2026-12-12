@@ -261,11 +261,19 @@ def devices():
 
 def records(day):
     date.fromisoformat(day)
-    rows=query("""WITH daily AS (SELECT pin,MIN(ts) AS first,MAX(ts) AS last FROM punches WHERE ts>=? AND ts<? GROUP BY pin),
-    pins AS (SELECT pin FROM staff UNION SELECT pin FROM daily)
-    SELECT pins.pin,COALESCE(staff.name,pins.pin),COALESCE(staff.department,''),daily.first,daily.last
-    FROM pins LEFT JOIN staff ON staff.pin=pins.pin LEFT JOIN daily ON daily.pin=pins.pin ORDER BY pins.pin""",(day+" 00:00:00",day+" 23:59:59~"))
-    return [{"pin":p,"name":n,"dept":d,"time_in":a[11:] if a else "--:--","time_out":b[11:] if b and b!=a else "--:--","status":"Present" if a else "Absent"} for p,n,d,a,b in rows]
+    rows=query("""WITH employees AS (
+        SELECT s.pin,s.name,s.department,COALESCE(a.branch,'') branch,COALESCE(a.shift,'') shift,'legacy' source
+        FROM staff s LEFT JOIN zig_assignments a ON a.pin=s.pin
+        UNION ALL SELECT s.pin,s.name,s.department,s.branch,'','scoped'
+        FROM zig_scoped_staff s JOIN zig_branch_company b ON b.branch=s.branch AND b.company_id=s.company
+    ), daily AS (
+        SELECT e.pin,e.name,e.department,e.branch,e.shift,e.source,MIN(p.ts) first,MAX(p.ts) last
+        FROM employees e LEFT JOIN punches p ON p.pin=e.pin AND p.ts>=? AND p.ts<?
+          AND EXISTS (SELECT 1 FROM zig_devices d WHERE d.sn=p.sn AND d.branch=e.branch AND e.branch<>'')
+        GROUP BY e.pin,e.name,e.department,e.branch,e.shift,e.source
+    )
+    SELECT pin,name,department,first,last,branch,shift,source FROM daily ORDER BY branch,pin""",(day+" 00:00:00",day+" 23:59:59~"))
+    return [{"pin":p,"name":n,"dept":d,"time_in":a[11:] if a else "--:--","time_out":b[11:] if b and b!=a else "--:--","status":"Present" if a else "Absent","branch":branch,"shift":shift,"source":source} for p,n,d,a,b,branch,shift,source in rows]
 
 @app.route("/api/report")
 def api_report():
@@ -283,10 +291,10 @@ def export_days(days, filename):
     si=StringIO()
     si.write("\ufeff")
     cw=csv.writer(si,delimiter=";")
-    cw.writerow(["Date","ID","Employee","Department","Clock In","Clock Out","Status"])
+    cw.writerow(["Date","ID","Employee","Department","Branch","Clock In","Clock Out","Status"])
     for day in days:
         for r in records(day):
-            cw.writerow([csv_safe(v) for v in [day,r["pin"],r["name"],r["dept"],r["time_in"],r["time_out"],r["status"]]])
+            cw.writerow([csv_safe(v) for v in [day,r["pin"],r["name"],r["dept"],r["branch"],r["time_in"],r["time_out"],r["status"]]])
     return Response(si.getvalue(),mimetype="text/csv",headers={"Content-Disposition":f'attachment; filename="{filename}"'})
 
 @app.route("/api/export")
@@ -407,7 +415,7 @@ def report_rows(day):
     shifts={n:(a,b) for n,a,b in query("SELECT name,starts,ends FROM zig_shifts")}
     leaves={p for (p,) in query("SELECT DISTINCT pin FROM zig_leaves WHERE starts<=? AND ends>=?",(day,day))}
     for r in rows:
-        r["branch"],r["shift"]=assignments.get(r["pin"],("",""))
+        # Branch and shift are already scoped by records().
         r["hours"]="—"
         r["late"]="—"
         a,b=r["time_in"],r["time_out"]
@@ -416,7 +424,7 @@ def report_rows(day):
             r["hours"]="%d:%02d"%(secs//3600,(secs%3600)//60)
         if a!="--:--" and b=="--:--":
             r["status"]="Missing punch"
-        if r["pin"] in leaves and r["status"]=="Absent":
+        if r["source"]=="legacy" and r["pin"] in leaves and r["status"]=="Absent":
             r["status"]="Leave"
         if a!="--:--" and r["shift"] in shifts:
             start,_=shifts[r["shift"]]
@@ -537,12 +545,12 @@ def monthly_xlsx():
         abort(400)
     if not branch or not query("SELECT 1 FROM zig_branches WHERE name=?",(branch,)):
         return Response("Select a valid branch first.",400)
-    employees=query("SELECT s.pin,s.name,s.department FROM staff s JOIN zig_assignments a ON a.pin=s.pin WHERE a.branch=? ORDER BY s.pin",(branch,))
+    employees=query("""SELECT s.pin,s.name,s.department FROM staff s JOIN zig_assignments a ON a.pin=s.pin WHERE a.branch=? UNION ALL SELECT s.pin,s.name,s.department FROM zig_scoped_staff s JOIN zig_branch_company b ON b.branch=s.branch AND b.company_id=s.company WHERE s.branch=? ORDER BY 1""",(branch,branch))
     # Scope both staff and source device to the selected branch.
     logs=query("""SELECT p.pin,substr(p.ts,1,10),MIN(p.ts),MAX(p.ts) FROM punches p
-       JOIN zig_devices d ON p.sn=d.sn JOIN zig_assignments a ON a.pin=p.pin
-       WHERE d.branch=? AND a.branch=? AND p.ts>=? AND p.ts<? GROUP BY p.pin,substr(p.ts,1,10)""",
-       (branch,branch,first.isoformat(),end.isoformat()))
+       JOIN zig_devices d ON p.sn=d.sn
+       WHERE d.branch=? AND p.ts>=? AND p.ts<? GROUP BY p.pin,substr(p.ts,1,10)""",
+       (branch,first.isoformat(),end.isoformat()))
     lookup={(p,d):(a,b) for p,d,a,b in logs}
     leaves=query("SELECT l.pin,l.starts,l.ends FROM zig_leaves l JOIN zig_assignments a ON a.pin=l.pin WHERE a.branch=? AND l.starts<? AND l.ends>=?",(branch,end.isoformat(),first.isoformat()))
     leave_map={}
@@ -695,7 +703,7 @@ def dashboard():
         branch_filter=request.args.get("branch","")
         body=panel(render_template_string("""<form method="get" class="fields"><input type="hidden" name="page" value="transactions"><label>التاريخ<input type="date" name="date" value="{{day}}"></label><label>الفرع<select name="branch"><option value="">جميع الفروع</option>{% for b in branches %}<option value="{{b}}" {% if b==branch_filter %}selected{% endif %}>{{b}}</option>{% endfor %}</select></label><button>عرض الحركات</button></form><small>أحدث 1000 حركة في التاريخ المحدد</small>""",day=day,branches=branches,branch_filter=branch_filter))
         headers=["التوقيت","رقم الموظف","الموظف","الفرع","الجهاز","الحالة"]
-        rows=query("SELECT p.ts,p.pin,COALESCE(s.name,p.pin),COALESCE(d.branch,''),p.sn,p.status FROM punches p LEFT JOIN zig_devices d ON p.sn=d.sn LEFT JOIN staff s ON p.pin=s.pin WHERE p.ts>=? AND p.ts<? AND (?='' OR d.branch=?) ORDER BY p.ts DESC LIMIT 1000",(day+" 00:00:00",day+" 23:59:59~",branch_filter,branch_filter))
+        rows=query("SELECT p.ts,p.pin,COALESCE(ss.name,s.name,p.pin),COALESCE(d.branch,''),p.sn,p.status FROM punches p LEFT JOIN zig_devices d ON p.sn=d.sn LEFT JOIN zig_assignments a ON a.pin=p.pin AND a.branch=d.branch LEFT JOIN staff s ON s.pin=a.pin LEFT JOIN zig_scoped_staff ss ON ss.pin=p.pin AND ss.branch=d.branch WHERE p.ts>=? AND p.ts<? AND (?='' OR d.branch=?) ORDER BY p.ts DESC LIMIT 1000",(day+" 00:00:00",day+" 23:59:59~",branch_filter,branch_filter))
     elif page=="settings":
         fields=[("current","الباسورد الحالي","password",[]),("new","الباسورد الجديد","password",[]),("confirm","تأكيد الباسورد","password",[])]
     if fields:

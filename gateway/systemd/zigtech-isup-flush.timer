@@ -1,0 +1,11 @@
+[Unit]
+Description=Retry pending ZIGTech ISUP attendance every minute
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Unit=zigtech-isup-flush.service
+
+[Install]
+WantedBy=timers.target

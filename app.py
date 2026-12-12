@@ -82,6 +82,9 @@ def init_db():
     query("CREATE TABLE IF NOT EXISTS tenant_devices (sn TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL, branch TEXT NOT NULL, last_seen TEXT, enabled INTEGER NOT NULL DEFAULT 1)")
     query("CREATE TABLE IF NOT EXISTS tenant_punches (tenant_id TEXT NOT NULL, sn TEXT NOT NULL, pin TEXT NOT NULL, ts TEXT NOT NULL, status TEXT NOT NULL, verify TEXT NOT NULL, PRIMARY KEY(tenant_id,sn,pin,ts,status,verify))")
     query("CREATE INDEX IF NOT EXISTS tenant_punches_report ON tenant_punches(tenant_id,ts,pin)")
+    query("CREATE TABLE IF NOT EXISTS tenant_shifts (tenant_id TEXT NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL, starts TEXT NOT NULL, ends TEXT NOT NULL, grace INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(tenant_id,code))")
+    query("CREATE TABLE IF NOT EXISTS tenant_shift_assignments (tenant_id TEXT NOT NULL, pin TEXT NOT NULL, shift_code TEXT NOT NULL, PRIMARY KEY(tenant_id,pin))")
+    query("CREATE TABLE IF NOT EXISTS tenant_leaves (tenant_id TEXT NOT NULL, id TEXT NOT NULL, pin TEXT NOT NULL, starts TEXT NOT NULL, ends TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(tenant_id,id))")
 
 _initialized = False
 @app.before_request
@@ -148,7 +151,7 @@ def protect_routes():
                 session.clear()
                 return redirect(url_for("login"))
             # Fail closed: never expose legacy global employee/device/report routes to tenants.
-            if request.path not in ("/workspace", "/logout", "/workspace/manage", "/workspace/report.csv"):
+            if request.path not in ("/workspace", "/logout", "/workspace/manage", "/workspace/report.csv", "/workspace/monthly.xlsx", "/workspace/policies"):
                 if request.path == "/" and request.method == "GET": return redirect("/workspace")
                 abort(403)
             if request.path not in ("/workspace", "/logout") and tenant_state(tenant)!="Active": abort(403)
@@ -811,6 +814,7 @@ def tenant_workspace():
         try: day=date.fromisoformat(day).isoformat()
         except ValueError: abort(400)
         rows=tenant_report(key,day)
+        body+=tenant_policy_panel(key)
         body+=render_template_string(TENANT_OPERATIONS,token=csrf(),branches=branches,employees=employees,devices=devices,rows=rows,day=day,counts=[("الموظفون",len(employees)),("لديهم بصمة",sum(bool(x[3]) for x in rows)),("لا توجد بصمة",sum(not x[3] for x in rows)),("الأجهزة",len(devices))])
     return shell("workspace",body)
 
@@ -877,6 +881,107 @@ def tenant_csv():
     for pin,name,branch,a,b in tenant_report(key,day):
         writer.writerow([csv_safe(x or "") for x in (pin,name,branch,a,b if b!=a else None)])
     return Response(out.getvalue(),mimetype="text/csv",headers={"Content-Disposition":'attachment; filename="attendance-'+day+'.csv"'})
+
+
+def tenant_policy_panel(key):
+    shifts=query("SELECT code,name,starts,ends,grace FROM tenant_shifts WHERE tenant_id=? ORDER BY code",(key,))
+    employees=query("SELECT pin,name FROM tenant_employees WHERE tenant_id=? ORDER BY pin",(key,))
+    assignments=query("SELECT pin,shift_code FROM tenant_shift_assignments WHERE tenant_id=? ORDER BY pin",(key,))
+    leaves=query("SELECT pin,starts,ends,kind FROM tenant_leaves WHERE tenant_id=? ORDER BY starts DESC",(key,))
+    return render_template_string("""
+<section class="panel"><h2>الشيفتات / Shifts</h2>
+<form class="fields" method="post" action="/workspace/policies"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="action" value="shift">
+<label>Code<input name="code" required></label><label>Name<input name="name" required></label><label>Start<input type="time" name="starts" required></label><label>End<input type="time" name="ends" required></label><label>Grace (minutes)<input type="number" name="grace" min="0" max="120" value="0" required></label><button>حفظ الشيفت</button></form>
+<table><thead><tr><th>Code</th><th>Name</th><th>Start</th><th>End</th><th>Grace</th></tr></thead><tbody>{% for row in shifts %}<tr>{% for v in row %}<td>{{v}}</td>{% endfor %}</tr>{% endfor %}</tbody></table>
+<form class="fields" method="post" action="/workspace/policies"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="action" value="assign"><label>Employee<select name="pin" required>{% for e in employees %}<option value="{{e[0]}}">{{e[1]}}</option>{% endfor %}</select></label><label>Shift<select name="code" required>{% for x in shifts %}<option value="{{x[0]}}">{{x[1]}}</option>{% endfor %}</select></label><button>تعيين الشيفت</button></form>
+<p>{% for a in assignments %}{{a[0]}} → {{a[1]}} · {% endfor %}</p></section>
+<section class="panel"><h2>الإجازات / Leaves</h2><form class="fields" method="post" action="/workspace/policies"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="action" value="leave"><label>Employee<select name="pin" required>{% for e in employees %}<option value="{{e[0]}}">{{e[1]}}</option>{% endfor %}</select></label><label>From<input type="date" name="starts" required></label><label>To<input type="date" name="ends" required></label><label>Type<input name="kind" required></label><button>تسجيل إجازة</button></form>
+<table><tbody>{% for row in leaves %}<tr>{% for v in row %}<td>{{v}}</td>{% endfor %}</tr>{% endfor %}</tbody></table></section>
+<section class="panel"><h2>التقرير الشهري / Monthly Excel</h2><form class="fields" method="get" action="/workspace/monthly.xlsx"><label>Month<input type="month" name="month" value="{{month}}" required></label><label>Branch<select name="branch"><option value="">All branches</option>{% for b in branches %}<option value="{{b[0]}}">{{b[1]}}</option>{% endfor %}</select></label><button>Excel</button></form><small>حساب أول وآخر بصمة، التأخير والإضافي التقديري؛ لا يعتبر كشف رواتب معتمدًا.</small></section>
+""",token=csrf(),shifts=shifts,employees=employees,assignments=assignments,leaves=leaves,month=today_sa().strftime("%Y-%m"),branches=query("SELECT code,name FROM tenant_branches WHERE tenant_id=? ORDER BY name",(key,)))
+
+@app.post("/workspace/policies")
+def tenant_policies():
+    key=tenant_context()
+    try:
+        action=value("action",16)
+        if action=="shift":
+            code=value("code",64);name=value("name")
+            starts=datetime.strptime(value("starts",5),"%H:%M").strftime("%H:%M")
+            ends=datetime.strptime(value("ends",5),"%H:%M").strftime("%H:%M")
+            grace=int(value("grace",3))
+            if starts==ends or not 0<=grace<=120: raise ValueError("Invalid shift")
+            query("INSERT INTO tenant_shifts(tenant_id,code,name,starts,ends,grace) VALUES (?,?,?,?,?,?) ON CONFLICT(tenant_id,code) DO UPDATE SET name=excluded.name,starts=excluded.starts,ends=excluded.ends,grace=excluded.grace",(key,code,name,starts,ends,grace))
+        elif action in ("assign","leave"):
+            pin=value("pin",64)
+            if not query("SELECT 1 FROM tenant_employees WHERE tenant_id=? AND pin=?",(key,pin)): raise ValueError("Unknown employee")
+            if action=="assign":
+                code=value("code",64)
+                if not query("SELECT 1 FROM tenant_shifts WHERE tenant_id=? AND code=?",(key,code)): raise ValueError("Unknown shift")
+                query("INSERT INTO tenant_shift_assignments(tenant_id,pin,shift_code) VALUES (?,?,?) ON CONFLICT(tenant_id,pin) DO UPDATE SET shift_code=excluded.shift_code",(key,pin,code))
+            else:
+                starts=date.fromisoformat(value("starts",10)).isoformat();ends=date.fromisoformat(value("ends",10)).isoformat()
+                if ends<starts: raise ValueError("Invalid dates")
+                if query("SELECT 1 FROM tenant_leaves WHERE tenant_id=? AND pin=? AND starts<=? AND ends>=?",(key,pin,ends,starts)): raise ValueError("Overlapping leave")
+                query("INSERT INTO tenant_leaves(tenant_id,id,pin,starts,ends,kind) VALUES (?,?,?,?,?,?)",(key,secrets.token_hex(16),pin,starts,ends,value("kind",64)))
+        else: abort(400)
+        flash("تم الحفظ")
+    except (ValueError,sqlite3.IntegrityError,RuntimeError): flash("راجع البيانات المدخلة")
+    return redirect("/workspace")
+
+@app.get("/workspace/monthly.xlsx")
+def tenant_monthly_xlsx():
+    from datetime import timedelta
+    from bisect import bisect_left
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    key=tenant_context()
+    try: first=datetime.strptime(request.args.get("month",today_sa().strftime("%Y-%m")),"%Y-%m").date().replace(day=1)
+    except ValueError: abort(400)
+    days=calendar.monthrange(first.year,first.month)[1]
+    last=first+timedelta(days=days)
+    branch=request.args.get("branch","")
+    if branch and not query("SELECT 1 FROM tenant_branches WHERE tenant_id=? AND code=?",(key,branch)): abort(400)
+    employees=query("""SELECT e.pin,e.name,e.branch,s.starts,s.ends,s.grace FROM tenant_employees e LEFT JOIN tenant_shift_assignments a ON a.tenant_id=e.tenant_id AND a.pin=e.pin LEFT JOIN tenant_shifts s ON s.tenant_id=a.tenant_id AND s.code=a.shift_code WHERE e.tenant_id=? AND (?='' OR e.branch=?) ORDER BY e.pin""",(key,branch,branch))
+    punches={}
+    for pin,ts in query("SELECT pin,ts FROM tenant_punches WHERE tenant_id=? AND ts>=? AND ts<? ORDER BY ts",(key,first.isoformat(),(last+timedelta(days=1)).isoformat())):
+        punches.setdefault(pin,[]).append(datetime.fromisoformat(ts))
+    leaves={}
+    for pin,a,b in query("SELECT pin,starts,ends FROM tenant_leaves WHERE tenant_id=? AND starts<? AND ends>=?",(key,last.isoformat(),first.isoformat())):
+        leaves.setdefault(pin,[]).append((a,b))
+    wb=Workbook();ws=wb.active;ws.title="Attendance"
+    ws.append(["PIN","Employee","Branch","Date","First punch","Last punch","Worked min","Late min","Overtime min","Status"])
+    totals=wb.create_sheet("Totals");totals.append(["PIN","Employee","Branch","Worked min","Late min","Overtime min","Present days","Leave days","No punch days","Missing punch days"])
+    for pin,name,b,start,end,grace in employees:
+        times=punches.get(pin,[]);work=late=extra=present=leave_days=absent=missing=0
+        for i in range(days):
+            d=first+timedelta(days=i);mid=datetime.combine(d,datetime.min.time());nextmid=mid+timedelta(days=1)
+            scheduled=bool(start and end)
+            if scheduled:
+                sh=datetime.combine(d,datetime.strptime(start,"%H:%M").time());en=datetime.combine(d,datetime.strptime(end,"%H:%M").time())
+                if en<=sh: en+=timedelta(days=1)
+                # Partition consecutive shifts at the midpoint of the off-duty gap to avoid double counting.
+                lo=sh-(sh-(en-timedelta(days=1)))/2;hi=en+((sh+timedelta(days=1))-en)/2
+            else: lo,hi=mid,nextmid
+            vals=times[bisect_left(times,lo):bisect_left(times,hi)]
+            a=vals[0] if vals else None;z=vals[-1] if len(set(vals))>1 else None
+            w=int((z-a).total_seconds()//60) if z else 0
+            l=max(0,int((a-sh).total_seconds()//60)-int(grace or 0)) if a and scheduled else 0
+            o=max(0,int((z-en).total_seconds()//60)) if z and scheduled else 0
+            onleave=any(x<=d.isoformat()<=y for x,y in leaves.get(pin,[]))
+            status="Present" if z else "Missing punch" if a else "Leave" if onleave else "No punch"
+            if d>today_sa() and not a: status="Future"
+            present+=status=="Present";leave_days+=status=="Leave";absent+=status=="No punch";missing+=status=="Missing punch"
+            work+=w;late+=l;extra+=o
+            ws.append([csv_safe(pin),csv_safe(name),csv_safe(b),d.isoformat(),a.isoformat(sep=" ") if a else "",z.isoformat(sep=" ") if z else "",w,l,o,status])
+        totals.append([csv_safe(pin),csv_safe(name),csv_safe(b),work,late,extra,present,leave_days,absent,missing])
+    for sheet in (ws,totals):
+        sheet.freeze_panes="A2";sheet.auto_filter.ref=sheet.dimensions
+        for cell in sheet[1]: cell.font=Font(bold=True,color="FFFFFF");cell.fill=PatternFill("solid",fgColor="435DDA")
+        for col in sheet.columns:
+            sheet.column_dimensions[col[0].column_letter].width=min(34,max(12,max(len(str(c.value or "")) for c in col)+2))
+    buf=BytesIO();wb.save(buf)
+    return Response(buf.getvalue(),mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",headers={"Content-Disposition":'attachment; filename="attendance-'+first.strftime("%Y-%m")+'.xlsx"'})
 
 if __name__=="__main__":
     app.run(host=os.getenv("HOST","0.0.0.0"),port=int(os.getenv("PORT",8000)))

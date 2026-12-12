@@ -1057,8 +1057,19 @@ def mobile_settings():
     accounts=query("SELECT pin,active FROM zig_mobile_accounts WHERE company=?",(company,))
     return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>{{style|safe}}</style><main><h1>الحضور بالموبايل</h1><a href="/company">رجوع</a><section class="panel"><h2>موقع الفرع</h2><form class="fields" method="post"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="site"><label>الفرع<select name="branch">{% for key,name in branches %}<option value="{{key}}">{{name}}</option>{% endfor %}</select></label><label>Latitude<input name="lat" required></label><label>Longitude<input name="lon" required></label><label>النطاق بالمتر<input name="radius" type="number" min="25" max="2000" value="100" required></label><button>حفظ</button></form>{{sites|safe}}</section><section class="panel"><h2>حساب الموظف</h2><form class="fields" method="post"><input type="hidden" name="csrf" value="{{token}}"><label>رقم الموظف<input name="pin" required></label><label>كلمة مرور جديدة (12 حرفاً فأكثر)<input type="password" name="password" minlength="12"></label><button name="kind" value="account">تفعيل / تغيير كلمة المرور</button><button name="kind" value="disable">إيقاف</button></form>{{accounts|safe}}<a href="/mobile/login">دخول الموظف</a></section></main></html>""",style=STYLE,token=csrf(),branches=branches,sites=table(["الفرع","Lat","Lon","النطاق"],sites),accounts=table(["الرقم","نشط"],accounts))
 
+def mobile_language():
+    lang=request.args.get("lang",session.get("mobile_lang","ar"))
+    return lang if lang in ("ar","en") else "ar"
+
+def mobile_notice(ar_text,en_text,status):
+    ar=mobile_language()=="ar"
+    return render_template_string("""<!doctype html><html lang="{{lang}}" dir="{{direction}}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>{{style|safe}}</style><main style="max-width:620px;margin:auto;padding:16px"><section class="panel"><h1>ZIGTech Attendance</h1><p role="alert">{{message}}</p><a class="btn secondary" href="{{back}}">{{label}}</a></section></main></html>""",lang="ar" if ar else "en",direction="rtl" if ar else "ltr",style=STYLE,message=ar_text if ar else en_text,back="/mobile/login" if request.path=="/mobile/login" else "/mobile",label="رجوع" if ar else "Back"),status
+
 @app.route("/mobile/login",methods=["GET","POST"])
 def mobile_login():
+    lang=mobile_language()
+    session["mobile_lang"]=lang
+    ar=lang=="ar"
     if request.method=="POST":
         company=request.form.get("company","")[:64]
         pin=request.form.get("pin","")[:64]
@@ -1072,12 +1083,12 @@ def mobile_login():
         query("DELETE FROM zig_login_limits WHERE bucket<?",(bucket-288,))
         query("DELETE FROM zig_mobile_attempts WHERE bucket<?",(bucket-288,))
         row=query("SELECT password_hash FROM zig_mobile_accounts WHERE company=? AND pin=? AND active=1",(company,pin))
-        if not row or not check_password_hash(row[0][0],password) or not mobile_employee(company,pin): abort(403)
+        if not row or not check_password_hash(row[0][0],password) or not mobile_employee(company,pin): return mobile_notice("بيانات الدخول غير صحيحة","Invalid login details",403)
         session.clear()
-        session.update(mobile_company=company,mobile_pin=pin,mobile_version=hashlib.sha256(row[0][0].encode()).hexdigest(),mobile_issued=int(time.time()))
+        session.update(mobile_lang=lang,mobile_company=company,mobile_pin=pin,mobile_version=hashlib.sha256(row[0][0].encode()).hexdigest(),mobile_issued=int(time.time()))
         csrf()
         return redirect("/mobile")
-    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>{{style|safe}}</style><main><section class="panel"><h1>ZIGTech | دخول الموظف</h1><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><label>كود الشركة<input name="company" required></label><label>رقم الموظف<input name="pin" required></label><label>كلمة المرور<input name="password" type="password" required></label><button>دخول</button></form></section></main></html>""",style=STYLE,token=csrf())
+    return render_template_string("""<!doctype html><html lang="{{lang}}" dir="{{'rtl' if ar else 'ltr'}}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>{{style|safe}}</style><main style="max-width:480px;margin:32px auto;padding:16px"><section class="panel" style="border-radius:20px"><nav><a href="/mobile/login?lang=ar">عربي</a> | <a href="/mobile/login?lang=en">EN</a></nav><h1>ZIGTech Attendance</h1><h2>{{"دخول الموظف" if ar else "Employee sign in"}}</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><label>{{"كود الشركة" if ar else "Company code"}}<input name="company" required autocomplete="organization"></label><label>{{"رقم الموظف" if ar else "Employee ID"}}<input name="pin" required autocomplete="username"></label><label>{{"كلمة المرور" if ar else "Password"}}<input name="password" type="password" required autocomplete="current-password"></label><button>{{"دخول" if ar else "Sign in"}}</button></form></section></main></html>""",style=STYLE,token=csrf(),lang=lang,ar=ar)
 
 @app.get("/mobile")
 def mobile_home():
@@ -1094,7 +1105,7 @@ def mobile_home():
     history=[(ts,labels.get(kind,kind),distance) for ts,kind,distance in rows]
     return render_template_string("""<!doctype html><html lang="{{lang}}" dir="{{'rtl' if ar else 'ltr'}}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#09233e"><title>ZIGTech Attendance</title><style>{{style|safe}}
     .mobile-shell{max-width:620px;margin:auto;padding:16px}.mobile-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.mobile-hero{background:#09233e;color:white;border-radius:20px;padding:24px;margin:16px 0}.mobile-hero h1{color:white;margin:10px 0}.mobile-hero p{color:#e2e8f0}.mobile-actions{display:grid;grid-template-columns:1fr 1fr;gap:12px}.mobile-actions button{min-height:90px;border-radius:16px;font-size:16px;font-weight:bold;background:#087f5b;color:white}.mobile-actions button:last-child{background:#b45309}.mobile-actions button:disabled{opacity:.6}.mobile-footer{margin:20px 0;text-align:center}.mobile-shell .panel{border-radius:18px}.mobile-shell a{padding:8px}
-    </style><main class="mobile-shell"><header class="mobile-head"><strong>ZIGTech Attendance</strong><nav><a href="/mobile?lang=ar" lang="ar">عربي</a><a href="/mobile?lang=en" lang="en">EN</a></nav></header><section class="mobile-hero"><h1>{{t.welcome}} {{name}}</h1><p>{{t.last}}</p>{% if history_rows %}<strong>{{history_rows[0][1]}}</strong><p>{{history_rows[0][0]}}</p>{% else %}<p>{{t.empty}}</p>{% endif %}</section><section class="panel"><p>{{t.privacy}}</p><form id="punch" method="post" action="/mobile/punch"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="lat"><input type="hidden" name="lon"><input type="hidden" name="accuracy"><input type="hidden" name="kind"><div class="mobile-actions"><button type="button" onclick="locate('in')">{{t.clockin}}</button><button type="button" onclick="locate('out')">{{t.clockout}}</button></div></form><p id="message" role="status" aria-live="polite"></p></section><section class="panel"><h2>{{t.history}}</h2>{{history|safe}}</section><form class="mobile-footer" method="post" action="/mobile/logout"><input type="hidden" name="csrf" value="{{token}}"><button>{{t.logout}}</button></form></main><script>const messages={{t|tojson}};function locate(kind){const f=document.getElementById('punch'),m=document.getElementById('message'),buttons=f.querySelectorAll('button');if(!navigator.geolocation){m.textContent=messages.error;return}buttons.forEach(b=>b.disabled=true);m.textContent=messages.locating;navigator.geolocation.getCurrentPosition(p=>{f.elements.lat.value=p.coords.latitude;f.elements.lon.value=p.coords.longitude;f.elements.accuracy.value=p.coords.accuracy;f.elements.kind.value=kind;f.submit()},()=>{m.textContent=messages.error;buttons.forEach(b=>b.disabled=false)},{enableHighAccuracy:true,maximumAge:0,timeout:15000})}</script></html>""",style=STYLE,lang=lang,ar=ar,t=t,name=employee[1],token=csrf(),history_rows=history,history=table(["التوقيت","الحركة","المسافة (م)"] if ar else ["Time","Action","Distance (m)"],history))
+    </style><main class="mobile-shell"><header class="mobile-head"><strong>ZIGTech Attendance</strong><nav><a href="/mobile?lang=ar" lang="ar">عربي</a><a href="/mobile?lang=en" lang="en">EN</a></nav></header><section class="mobile-hero"><h1>{{t.welcome}} {{name}}</h1><p>{{t.last}}</p>{% if history_rows %}<strong>{{history_rows[0][1]}}</strong><p>{{history_rows[0][0]}}</p>{% else %}<p>{{t.empty}}</p>{% endif %}</section><section class="panel">{% for message in get_flashed_messages() %}<p role="status">{{message}}</p>{% endfor %}<p>{{t.privacy}}</p><form id="punch" method="post" action="/mobile/punch"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="lat"><input type="hidden" name="lon"><input type="hidden" name="accuracy"><input type="hidden" name="kind"><div class="mobile-actions"><button type="button" onclick="locate('in')">{{t.clockin}}</button><button type="button" onclick="locate('out')">{{t.clockout}}</button></div></form><p id="message" role="status" aria-live="polite"></p></section><section class="panel"><h2>{{t.history}}</h2>{{history|safe}}</section><form class="mobile-footer" method="post" action="/mobile/logout"><input type="hidden" name="csrf" value="{{token}}"><button>{{t.logout}}</button></form></main><script>const messages={{t|tojson}};function locate(kind){const f=document.getElementById('punch'),m=document.getElementById('message'),buttons=f.querySelectorAll('button');if(!navigator.geolocation){m.textContent=messages.error;return}buttons.forEach(b=>b.disabled=true);m.textContent=messages.locating;navigator.geolocation.getCurrentPosition(p=>{f.elements.lat.value=p.coords.latitude;f.elements.lon.value=p.coords.longitude;f.elements.accuracy.value=p.coords.accuracy;f.elements.kind.value=kind;f.submit()},()=>{m.textContent=messages.error;buttons.forEach(b=>b.disabled=false)},{enableHighAccuracy:true,maximumAge:0,timeout:15000})}</script></html>""",style=STYLE,lang=lang,ar=ar,t=t,name=employee[1],token=csrf(),history_rows=history,history=table(["التوقيت","الحركة","المسافة (م)"] if ar else ["Time","Action","Distance (m)"],history))
 
 @app.post("/mobile/punch")
 def mobile_punch():
@@ -1104,7 +1115,7 @@ def mobile_punch():
     if not employee: abort(403)
     branch=employee[0]
     sites=query("SELECT lat,lon,radius FROM zig_mobile_sites WHERE company=? AND branch=?",(company,branch))
-    if not sites: return Response("Branch location not configured",409)
+    if not sites: return mobile_notice("لم يتم تحديد موقع الفرع، تواصل مع الإدارة","Branch location not configured. Contact your manager.",409)
     try:
         lat,lon=coordinates(request.form.get("lat"),request.form.get("lon"))
         accuracy=float(request.form.get("accuracy"))
@@ -1113,20 +1124,22 @@ def mobile_punch():
     except (ValueError,TypeError): abort(400)
     a,b,r=sites[0]
     distance=distance_m(lat,lon,float(a),float(b))
-    if distance+accuracy>int(r): return Response("Outside permitted location or insufficient GPS accuracy",403)
+    if distance+accuracy>int(r): return mobile_notice("أنت خارج نطاق الفرع أو دقة الموقع غير كافية","Outside permitted location or insufficient GPS accuracy",403)
     ts=datetime.now(ZoneInfo("Asia/Riyadh")).strftime("%Y-%m-%d %H:%M:%S")
     result=query("""INSERT INTO zig_mobile_events
         SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS (
         SELECT 1 FROM zig_mobile_events WHERE company=? AND pin=? AND ts>=datetime(?,'-60 seconds'))
         ON CONFLICT(company,pin,ts) DO NOTHING RETURNING id""",
         (secrets.token_hex(16),company,pin,branch,ts,kind,int(distance),int(accuracy),company,pin,ts))
-    if not result: return Response("Please wait before recording another punch",409)
+    if not result: return mobile_notice("انتظر دقيقة قبل تسجيل حركة أخرى","Please wait before recording another punch",409)
+    flash("تم تسجيل الحركة بنجاح" if mobile_language()=="ar" else "Punch recorded successfully")
     return redirect("/mobile")
 
 @app.post("/mobile/logout")
 def mobile_logout():
+    lang=mobile_language()
     session.clear()
-    return redirect("/mobile/login")
+    return redirect("/mobile/login?lang="+lang)
 
 def attendance_alerts(day,rows,shifts,now):
     alerts=[]

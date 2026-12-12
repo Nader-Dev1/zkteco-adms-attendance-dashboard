@@ -60,6 +60,20 @@ class TenantTests(unittest.TestCase):
         rows=list(load_workbook(BytesIO(result.data)).active.values)
         self.assertEqual(len(rows),32)
         self.assertTrue(all(row[1]=="EA" for row in rows[1:]))
+    def test_registration_boundary(self):
+        self.login()
+        with self.client.session_transaction() as sess:
+            token=sess["csrf"]
+        def register(kind,ident,branch,protocol="ISAPI"):
+            return self.client.post("/company/manage",data={"csrf":token,"kind":kind,"identifier":ident,"branch":branch,"name":"New","protocol":protocol})
+        self.assertEqual(register("new_employee","E2","BA").status_code,302)
+        self.assertEqual(service.query("SELECT branch FROM zig_assignments WHERE pin='E2'"),[("BA",)])
+        self.assertEqual(register("new_employee","EB","BA").status_code,409)
+        self.assertEqual(register("new_employee","E3","BB").status_code,409)
+        self.assertEqual(register("new_device","D2","BA").status_code,302)
+        self.assertEqual(service.query("SELECT protocol FROM zig_device_protocol WHERE sn='D2'"),[("ISAPI",)])
+        self.assertEqual(register("new_device","DB","BA").status_code,409)
+        self.assertEqual(register("new_device","D3","BB").status_code,409)
     def test_disabled_account(self):
         self.login()
         service.query("UPDATE zig_company_users SET active=0 WHERE username=?",("usera",))

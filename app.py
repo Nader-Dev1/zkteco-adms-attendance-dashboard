@@ -157,6 +157,8 @@ def init_db():
         id TEXT PRIMARY KEY,company TEXT NOT NULL,name TEXT NOT NULL,starts TEXT NOT NULL,ends TEXT NOT NULL)""")
     query("""INSERT OR IGNORE INTO zig_shift_versions SELECT id,company,name,starts,ends FROM zig_company_shifts""")
     query("""INSERT OR IGNORE INTO zig_schedule_history SELECT company,pin,'0001-01-01',shift FROM zig_company_schedules""")
+    query("""CREATE TABLE IF NOT EXISTS zig_company_holidays (
+        company TEXT NOT NULL,day TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(company,day))""")
     query("CREATE TABLE IF NOT EXISTS zig_admin (id INTEGER PRIMARY KEY, password_hash TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_login_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
 
@@ -531,9 +533,11 @@ def report_rows(day, company=None):
     leaves={p for (p,) in query("SELECT DISTINCT pin FROM zig_leaves WHERE starts<=? AND ends>=?",(day,day))}
     company_leaves={(c,p) for c,p in query("SELECT company,pin FROM zig_company_leaves WHERE starts<=? AND ends>=?",(day,day))}
     owners=dict(query("SELECT branch,company_id FROM zig_branch_company"))
+    holidays=dict(query("SELECT company,name FROM zig_company_holidays WHERE day=?",(day,)))
     for r in rows:
         r.update(shift_metrics(day,r["first_ts"],r["last_ts"],*shifts.get(r["shift"],(None,None))))
         if r["first_ts"] and not r["last_ts"]: r["status"]="Missing punch"
+        if r["status"]=="Absent" and owners.get(r["branch"]) in holidays: r["status"]="Holiday"
         if r["status"]=="Absent" and ((r["source"]=="legacy" and r["pin"] in leaves) or (owners.get(r["branch"]),r["pin"]) in company_leaves): r["status"]="Leave"
     return rows
 
@@ -1104,7 +1108,7 @@ def attendance_alerts(day,rows,shifts,now):
         end=datetime.fromisoformat(day+" "+ends)
         if end<start: end+=timedelta(days=1)
         target=r["pin"]+" / "+r["name"]
-        if r["status"]=="Leave": continue
+        if r["status"] in ("Leave","Holiday"): continue
         if r["status"]=="Absent" and now>=end:
             alerts.append(("غياب",target,r["branch"],"لا توجد حركة حضور"))
         if r["status"]=="Missing punch" and now>=end+timedelta(hours=1):
@@ -1126,6 +1130,14 @@ def company_schedules():
                 a,b=value("starts",5),value("ends",5)
                 if datetime.strptime(a,"%H:%M")==datetime.strptime(b,"%H:%M"): raise ValueError()
                 query("INSERT INTO zig_shift_versions VALUES (?,?,?,?,?)",("company-shift-"+secrets.token_hex(16),company,name,a,b))
+            elif kind=="holiday":
+                day=date.fromisoformat(value("day",10)).isoformat()
+                if day<today_sa().isoformat(): abort(400)
+                query("INSERT INTO zig_company_holidays VALUES (?,?,?) ON CONFLICT(company,day) DO UPDATE SET name=excluded.name",(company,day,value("name",100)))
+            elif kind=="holiday_remove":
+                day=date.fromisoformat(value("day",10)).isoformat()
+                if day<today_sa().isoformat(): abort(400)
+                query("DELETE FROM zig_company_holidays WHERE company=? AND day=?",(company,day))
             elif kind in ("assign","leave"):
                 pin=value("pin",64)
                 if not mobile_employee(company,pin): abort(403)
@@ -1147,7 +1159,8 @@ def company_schedules():
     shifts=query("SELECT id,name,starts,ends FROM zig_shift_versions WHERE company=? ORDER BY name,starts,ends",(company,))
     assigned=query("SELECT s.pin,c.name,s.effective,c.starts,c.ends FROM zig_schedule_history s JOIN zig_shift_versions c ON c.id=s.shift AND c.company=s.company WHERE s.company=? ORDER BY s.effective DESC",(company,))
     leaves=query("SELECT pin,starts,ends,kind FROM zig_company_leaves WHERE company=? ORDER BY starts DESC",(company,))
-    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>{{style|safe}}</style><main><h1>الشيفتات والإجازات</h1><a href="/company">رجوع</a><section class="panel"><h2>إضافة شيفت</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="shift"><label>الاسم<input name="name" required></label><label>البداية<input type="time" name="starts" required></label><label>النهاية<input type="time" name="ends" required></label><button>حفظ</button></form>{{shift_table|safe}}</section><section class="panel"><h2>تعيين شيفت</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="assign"><label>رقم الموظف<input name="pin" required></label><label>الشيفت<select name="shift">{% for id,name,a,b in shifts %}<option value="{{id}}">{{name}} ({{a}}–{{b}})</option>{% endfor %}</select></label><label>تاريخ السريان<input type="date" name="effective" min="{{today}}" value="{{today}}" required></label><button>حفظ</button></form>{{assigned|safe}}</section><section class="panel"><h2>تسجيل إجازة</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="leave"><label>الموظف<input name="pin" required></label><label>من<input type="date" name="starts" required></label><label>إلى<input type="date" name="ends" required></label><label>النوع<input name="leave_kind" required></label><button>حفظ</button></form>{{leaves|safe}}</section></main></html>""",style=STYLE,token=csrf(),shifts=shifts,shift_table=table(["الشيفت","البداية","النهاية"],[x[1:] for x in shifts]),today=today_sa().isoformat(),assigned=table(["الموظف","الشيفت","تاريخ السريان","البداية","النهاية"],assigned),leaves=table(["الموظف","من","إلى","النوع"],leaves))
+    holidays=query("SELECT day,name FROM zig_company_holidays WHERE company=? ORDER BY day DESC",(company,))
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>{{style|safe}}</style><main><h1>الشيفتات والإجازات</h1><a href="/company">رجوع</a><section class="panel"><h2>إضافة شيفت</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="shift"><label>الاسم<input name="name" required></label><label>البداية<input type="time" name="starts" required></label><label>النهاية<input type="time" name="ends" required></label><button>حفظ</button></form>{{shift_table|safe}}</section><section class="panel"><h2>تعيين شيفت</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="assign"><label>رقم الموظف<input name="pin" required></label><label>الشيفت<select name="shift">{% for id,name,a,b in shifts %}<option value="{{id}}">{{name}} ({{a}}–{{b}})</option>{% endfor %}</select></label><label>تاريخ السريان<input type="date" name="effective" min="{{today}}" value="{{today}}" required></label><button>حفظ</button></form>{{assigned|safe}}</section><section class="panel"><h2>تسجيل إجازة</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="leave"><label>الموظف<input name="pin" required></label><label>من<input type="date" name="starts" required></label><label>إلى<input type="date" name="ends" required></label><label>النوع<input name="leave_kind" required></label><button>حفظ</button></form>{{leaves|safe}}</section><section class="panel"><h2>العطلات الرسمية</h2><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="holiday"><label>التاريخ<input type="date" name="day" min="{{today}}" required></label><label>اسم العطلة<input name="name" required></label><button>حفظ</button></form>{% for day,name in holidays %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="holiday_remove"><input type="hidden" name="day" value="{{day}}"><span>{{day}} — {{name}}</span>{% if day>=today %}<button>إلغاء العطلة</button>{% endif %}</form>{% endfor %}</section></main></html>""",style=STYLE,token=csrf(),holidays=holidays,shifts=shifts,shift_table=table(["الشيفت","البداية","النهاية"],[x[1:] for x in shifts]),today=today_sa().isoformat(),assigned=table(["الموظف","الشيفت","تاريخ السريان","البداية","النهاية"],assigned),leaves=table(["الموظف","من","إلى","النوع"],leaves))
 
 @app.get("/company/alerts")
 def company_alerts():

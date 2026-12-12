@@ -86,6 +86,18 @@ class TenantTests(unittest.TestCase):
         b=service.tenant_report("B","2026-12-12")
         self.assertIn(("EB","Company A EB","BA","2026-12-12 10:00:00","2026-12-12 10:00:00"),a)
         self.assertIn(("EB","Employee EB","BB","2026-12-12 09:00:00","2026-12-12 09:00:00"),b)
+    def test_subscription_quota(self):
+        self.login()
+        service.query("INSERT INTO zig_subscriptions VALUES (?,?,?,?,?,?)",("A","Basic","",1,1,1))
+        with self.client.session_transaction() as sess:
+            token=sess["csrf"]
+        for kind in ("scoped_employee","new_employee","new_device"):
+            data={"csrf":token,"kind":kind,"identifier":"NEW","branch":"BA","name":"New","protocol":"ISAPI"}
+            self.assertEqual(self.client.post("/company/manage",data=data).status_code,409)
+        service.query("UPDATE zig_subscriptions SET max_employees=0,max_devices=0 WHERE company='A'")
+        self.assertEqual(self.client.post("/company/manage",data={"csrf":token,"kind":"scoped_employee","identifier":"NEW","branch":"BA","name":"New"}).status_code,302)
+        service.query("UPDATE zig_subscriptions SET active=0 WHERE company='A'")
+        self.assertEqual(self.client.post("/company/manage",data={"csrf":token,"kind":"scoped_employee","identifier":"NEXT","branch":"BA","name":"New"}).status_code,403)
     def test_disabled_account(self):
         self.login()
         service.query("UPDATE zig_company_users SET active=0 WHERE username=?",("usera",))

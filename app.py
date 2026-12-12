@@ -89,7 +89,7 @@ def protect_routes():
     secret = os.getenv("ZIGTECH_ADMIN_PASSWORD","")
     device_request = request.path.startswith("/iclock/")
     gateway_request = request.path == "/api/gateway/events"
-    tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx")
+    tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx","/company/manage")
     if tenant_request:
         if request.method == "POST" and (not session.get("csrf") or not hmac.compare_digest(str(session["csrf"]),str(request.form.get("csrf","")))): abort(403)
     elif gateway_request:
@@ -738,7 +738,35 @@ def company_portal():
     if not name: abort(403)
     rows=tenant_report(company,day)
     devices=query("""SELECT d.sn,d.name,b.display_name,COALESCE(t.last_seen,'—') FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch LEFT JOIN terminals t ON t.sn=d.sn WHERE b.company_id=?""",(company,))
-    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>{{name}}</h1><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></header><section class="panel"><form method="get" class="fields"><input type="date" name="date" value="{{day}}"><button>عرض</button>{% if export_allowed %}<a class="btn secondary" href="/company/export?date={{day}}">CSV</a>{% endif %}</form>{% if export_allowed %}<form method="get" action="/company/monthly.xlsx" class="fields"><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><button>Excel شهري</button></form>{% endif %}<h2>الحضور والانصراف</h2>{{report|safe}}</section><section class="panel"><h2>الأجهزة</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,export_allowed=can_export_company(),report=table(["ID","الاسم","الفرع","أول بصمة","آخر بصمة"],rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال"],devices))
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>{{name}}</h1><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></header><section class="panel"><form method="get" class="fields"><input type="date" name="date" value="{{day}}"><button>عرض</button>{% if export_allowed %}<a class="btn secondary" href="/company/export?date={{day}}">CSV</a>{% endif %}</form>{% if export_allowed %}<form method="get" action="/company/monthly.xlsx" class="fields"><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><button>Excel شهري</button></form>{% endif %}{% if export_allowed %}<a class="btn secondary" href="/company/manage">إدارة الموظفين والأجهزة</a>{% endif %}<h2>الحضور والانصراف</h2>{{report|safe}}</section><section class="panel"><h2>الأجهزة</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,export_allowed=can_export_company(),report=table(["ID","الاسم","الفرع","أول بصمة","آخر بصمة"],rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال"],devices))
+
+@app.route("/company/manage",methods=["GET","POST"])
+def tenant_manage():
+    if not can_export_company(): abort(403)
+    company=session["company_id"]
+    if request.method=="POST":
+        try:
+            kind=value("kind",16)
+            # Keep ownership and identifiers immutable in the legacy shared schema.
+            # New records and branch reassignment remain Super Admin operations.
+            ident=value("identifier",100)
+            name=value("name",120)
+            if kind=="employee":
+                department=value("department",120,False)
+                query("""UPDATE staff SET name=?,department=? WHERE pin=? AND EXISTS
+                  (SELECT 1 FROM zig_assignments a JOIN zig_branch_company b ON b.branch=a.branch
+                   WHERE a.pin=staff.pin AND b.company_id=?)""",(name,department,ident,company))
+            elif kind=="device":
+                query("""UPDATE zig_devices SET name=? WHERE sn=? AND EXISTS
+                  (SELECT 1 FROM zig_branch_company b WHERE b.branch=zig_devices.branch AND b.company_id=?)""",(name,ident,company))
+            else: abort(400)
+        except ValueError:
+            abort(400)
+        return redirect("/company/manage")
+    staff=query("""SELECT s.pin,s.name,s.department,b.display_name FROM staff s
+      JOIN zig_assignments a ON a.pin=s.pin JOIN zig_branch_company b ON b.branch=a.branch WHERE b.company_id=? ORDER BY s.pin""",(company,))
+    devices=query("""SELECT d.sn,d.name,b.display_name FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch WHERE b.company_id=? ORDER BY d.sn""",(company,))
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>إدارة الموظفين والأجهزة</h1><a class="btn secondary" href="/company">رجوع</a></header><p>تعديل الأسماء والأقسام فقط. إضافة السجلات ونقل الفروع من الإدارة الرئيسية.</p><section class="panel"><h2>الموظفون</h2>{% for pin,name,department,branch in staff %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="employee"><input type="hidden" name="identifier" value="{{pin}}"><label>{{pin}} / {{branch}}<input name="name" value="{{name}}" required></label><label>القسم<input name="department" value="{{department}}"></label><button>حفظ</button></form>{% else %}<p>لا يوجد موظفون</p>{% endfor %}</section><section class="panel"><h2>الأجهزة</h2>{% for sn,name,branch in devices %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="device"><input type="hidden" name="identifier" value="{{sn}}"><label>{{sn}} / {{branch}}<input name="name" value="{{name}}" required></label><button>حفظ</button></form>{% else %}<p>لا توجد أجهزة</p>{% endfor %}</section></main></html>""",style=STYLE,token=csrf(),staff=staff,devices=devices)
 
 @app.get("/company/export")
 def company_export():

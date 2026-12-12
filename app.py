@@ -162,6 +162,8 @@ def init_db():
     query("""CREATE TABLE IF NOT EXISTS zig_archives (
         company TEXT NOT NULL,kind TEXT NOT NULL,ident TEXT NOT NULL,day TEXT NOT NULL,
         PRIMARY KEY(company,kind,ident))""")
+    query("""CREATE TABLE IF NOT EXISTS zig_login_limits (
+        scope TEXT NOT NULL,bucket INTEGER NOT NULL,count INTEGER NOT NULL,PRIMARY KEY(scope,bucket))""")
     query("CREATE TABLE IF NOT EXISTS zig_admin (id INTEGER PRIMARY KEY, password_hash TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_login_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
 
@@ -237,6 +239,9 @@ def protect_routes():
         if protocol and protocol[0][0] != "ADMS": abort(403)
     elif mobile_request:
         if request.path!="/mobile/login":
+            if not 0<=time.time()-session.get("mobile_issued",0)<=43200:
+                session.clear()
+                return redirect("/mobile/login")
             row=query("SELECT password_hash FROM zig_mobile_accounts WHERE company=? AND pin=? AND active=1",(session.get("mobile_company",""),session.get("mobile_pin","")))
             if not row or session.get("mobile_version")!=hashlib.sha256(row[0][0].encode()).hexdigest():
                 session.clear()
@@ -257,6 +262,9 @@ def no_cache(response):
     response.headers["Cache-Control"]="no-store"
     response.headers["X-Content-Type-Options"]="nosniff"
     response.headers["X-Frame-Options"]="DENY"
+    response.headers["Referrer-Policy"]="no-referrer"
+    response.headers["Permissions-Policy"]="geolocation=(self), camera=(self), microphone=()"
+    if request.is_secure or os.getenv("VERCEL"): response.headers["Strict-Transport-Security"]="max-age=31536000"
     return response
 
 def device_status(seen,now=None):
@@ -1056,12 +1064,17 @@ def mobile_login():
         pin=request.form.get("pin","")[:64]
         password=request.form.get("password","")[:128]
         bucket=int(time.time())//300
-        attempts=query("INSERT INTO zig_mobile_attempts VALUES (?,1) ON CONFLICT(bucket) DO UPDATE SET count=count+1 RETURNING count",(bucket,))
-        if int(attempts[0][0])>100: abort(429)
+        scope=hashlib.sha256(json.dumps([company,pin],ensure_ascii=False).encode()).hexdigest()
+        attempts=query("INSERT INTO zig_login_limits VALUES (?,?,1) ON CONFLICT(scope,bucket) DO UPDATE SET count=count+1 RETURNING count",(scope,bucket))
+        if int(attempts[0][0])>8: abort(429)
+        global_attempts=query("INSERT INTO zig_mobile_attempts VALUES (?,1) ON CONFLICT(bucket) DO UPDATE SET count=count+1 RETURNING count",(bucket,))
+        if int(global_attempts[0][0])>500: abort(429)
+        query("DELETE FROM zig_login_limits WHERE bucket<?",(bucket-288,))
+        query("DELETE FROM zig_mobile_attempts WHERE bucket<?",(bucket-288,))
         row=query("SELECT password_hash FROM zig_mobile_accounts WHERE company=? AND pin=? AND active=1",(company,pin))
         if not row or not check_password_hash(row[0][0],password) or not mobile_employee(company,pin): abort(403)
         session.clear()
-        session.update(mobile_company=company,mobile_pin=pin,mobile_version=hashlib.sha256(row[0][0].encode()).hexdigest())
+        session.update(mobile_company=company,mobile_pin=pin,mobile_version=hashlib.sha256(row[0][0].encode()).hexdigest(),mobile_issued=int(time.time()))
         csrf()
         return redirect("/mobile")
     return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>{{style|safe}}</style><main><section class="panel"><h1>ZIGTech | دخول الموظف</h1><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><label>كود الشركة<input name="company" required></label><label>رقم الموظف<input name="pin" required></label><label>كلمة المرور<input name="password" type="password" required></label><button>دخول</button></form></section></main></html>""",style=STYLE,token=csrf())
@@ -1185,6 +1198,7 @@ def company_alerts():
         JOIN zig_branch_company b ON b.branch=d.branch
         LEFT JOIN terminals t ON t.sn=d.sn WHERE b.company_id=?""",(company,))
     for sn,name,branch,seen in devices:
+        if device_archived(sn): continue
         state=device_status(seen,now)
         if state!="Online": alerts.append(("اتصال الجهاز",sn+" / "+name,branch,state))
     subscription=query("SELECT plan,expires,active FROM zig_subscriptions WHERE company=?",(company,))

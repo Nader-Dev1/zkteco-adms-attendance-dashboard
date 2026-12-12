@@ -141,7 +141,7 @@ def protect_routes():
     secret = os.getenv("ZIGTECH_ADMIN_PASSWORD","")
     device_request = request.path.startswith("/iclock/")
     gateway_request = request.path == "/api/gateway/events"
-    tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx","/company/manage")
+    tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx","/company/manage","/company/print")
     if tenant_request:
         if request.method == "POST" and (not session.get("csrf") or not hmac.compare_digest(str(session["csrf"]),str(request.form.get("csrf","")))): abort(403)
     elif gateway_request:
@@ -279,7 +279,7 @@ def gateway_events():
 def devices():
     return jsonify([{"serial":sn,"last_seen":seen} for sn,seen in query("SELECT sn,last_seen FROM terminals ORDER BY sn")])
 
-def records(day):
+def records(day, company=None):
     date.fromisoformat(day)
     rows=query("""WITH employees AS (
         SELECT s.pin,s.name,s.department,COALESCE(a.branch,'') branch,COALESCE(a.shift,'') shift,'legacy' source
@@ -293,9 +293,10 @@ def records(day):
           AND p.ts>=CASE WHEN z.ends<z.starts THEN datetime(? || ' ' || z.starts,'-4 hours') ELSE ? END
           AND p.ts<CASE WHEN z.ends<z.starts THEN datetime(? || ' ' || z.starts,'+20 hours') ELSE ? END
           AND EXISTS (SELECT 1 FROM zig_devices d WHERE d.sn=p.sn AND d.branch=e.branch AND e.branch<>'')
+        WHERE (? IS NULL OR EXISTS (SELECT 1 FROM zig_branch_company b WHERE b.branch=e.branch AND b.company_id=?))
         GROUP BY e.pin,e.name,e.department,e.branch,e.shift,e.source
     )
-    SELECT pin,name,department,first,last,branch,shift,source FROM daily ORDER BY branch,pin""",(day,day+" 00:00:00",day,day+" 23:59:59~"))
+    SELECT pin,name,department,first,last,branch,shift,source FROM daily ORDER BY branch,pin""",(day,day+" 00:00:00",day,day+" 23:59:59~",company,company))
     return [{"pin":p,"name":n,"dept":d,"time_in":a[11:] if a else "--:--","time_out":b[11:] if b and b!=a else "--:--","status":"Present" if a else "Absent","branch":branch,"shift":shift,"source":source,"first_ts":a,"last_ts":b if b!=a else None} for p,n,d,a,b,branch,shift,source in rows]
 
 @app.route("/api/report")
@@ -449,8 +450,8 @@ def shift_metrics(day, first, last, starts=None, ends=None):
             result["overtime"]=str(max(0,int((b-max(end,a)).total_seconds()//60)))
     return result
 
-def report_rows(day):
-    rows=records(day)
+def report_rows(day, company=None):
+    rows=records(day, company)
     shifts={n:(a,b) for n,a,b in query("SELECT name,starts,ends FROM zig_shifts")}
     leaves={p for (p,) in query("SELECT DISTINCT pin FROM zig_leaves WHERE starts<=? AND ends>=?",(day,day))}
     for r in rows:
@@ -820,6 +821,14 @@ def tenant_report(company,day):
         AND EXISTS (SELECT 1 FROM zig_devices d JOIN zig_branch_company db ON db.branch=d.branch WHERE d.sn=p.sn AND db.company_id=b.company_id AND d.branch=s.branch)
       GROUP BY s.pin,s.name,b.display_name ORDER BY s.pin""",(company,company,company,day+" 00:00:00",day+" 23:59:59~"))
 
+def company_detail(company,day):
+    branches=dict(query("SELECT branch,display_name FROM zig_branch_company WHERE company_id=?",(company,)))
+    return [(r["pin"],r["name"],branches[r["branch"]],r["first_ts"],r["last_ts"],
+             r["hours"],r["late"],r["early"],r["overtime"],r["status"])
+            for r in report_rows(day,company) if r["branch"] in branches]
+
+COMPANY_REPORT_HEADERS=["رقم الموظف","الاسم","الفرع","أول بصمة","آخر بصمة","المدة","التأخير (د)","الانصراف المبكر (د)","الإضافي التقديري (د)","الحالة"]
+
 def can_export_company():
     return bool(query("SELECT 1 FROM zig_company_roles WHERE username=? AND role='manager'",(session.get("company_user",""),)))
 
@@ -831,9 +840,9 @@ def company_portal():
     except ValueError: abort(400)
     name=query("SELECT name_ar FROM zig_companies WHERE id=?",(company,))
     if not name: abort(403)
-    rows=tenant_report(company,day)
+    rows=company_detail(company,day)
     devices=query("""SELECT d.sn,d.name,b.display_name,COALESCE(t.last_seen,'—') FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch LEFT JOIN terminals t ON t.sn=d.sn WHERE b.company_id=?""",(company,))
-    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>{{name}}</h1><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></header><section class="panel"><form method="get" class="fields"><input type="date" name="date" value="{{day}}"><button>عرض</button>{% if export_allowed %}<a class="btn secondary" href="/company/export?date={{day}}">CSV</a>{% endif %}</form>{% if export_allowed %}<form method="get" action="/company/monthly.xlsx" class="fields"><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><button>Excel شهري</button></form>{% endif %}{% if export_allowed %}<a class="btn secondary" href="/company/manage">إدارة الموظفين والأجهزة</a>{% endif %}<h2>الحضور والانصراف</h2>{{report|safe}}</section><section class="panel"><h2>الأجهزة</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,export_allowed=can_export_company(),report=table(["ID","الاسم","الفرع","أول بصمة","آخر بصمة"],rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال"],devices))
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>{{name}}</h1><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></header><section class="panel"><form method="get" class="fields"><input type="date" name="date" value="{{day}}"><button>عرض</button>{% if export_allowed %}<a class="btn secondary" href="/company/export?date={{day}}">CSV</a>{% endif %}</form>{% if export_allowed %}<form method="get" action="/company/monthly.xlsx" class="fields"><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><button>Excel شهري</button><button formaction="/company/print">طباعة / PDF</button></form>{% endif %}{% if export_allowed %}<a class="btn secondary" href="/company/manage">إدارة الموظفين والأجهزة</a>{% endif %}<h2>الحضور والانصراف</h2>{{report|safe}}</section><section class="panel"><h2>الأجهزة</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,export_allowed=can_export_company(),report=table(COMPANY_REPORT_HEADERS,rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال"],devices))
 
 @app.route("/company/manage",methods=["GET","POST"])
 def tenant_manage():
@@ -900,8 +909,8 @@ def company_export():
     except ValueError: abort(400)
     out=StringIO();out.write("\\ufeff")
     writer=csv.writer(out)
-    writer.writerow(["ID","Name","Branch","First","Last"])
-    for row in tenant_report(session["company_id"],day):
+    writer.writerow(COMPANY_REPORT_HEADERS)
+    for row in company_detail(session["company_id"],day):
         writer.writerow([csv_safe(v if v is not None else "") for v in row])
     return Response(out.getvalue(),mimetype="text/csv",headers={"Content-Disposition":'attachment; filename="company-attendance.csv"'})
 
@@ -921,22 +930,48 @@ def company_monthly():
     ws=wb.active
     ws.title="Attendance"
     ws.sheet_view.rightToLeft=True
-    ws.append(["التاريخ","رقم الموظف","الاسم","الفرع","أول بصمة","آخر بصمة"])
+    ws.append(["التاريخ"]+COMPANY_REPORT_HEADERS)
     for cell in ws[1]:
         cell.font=Font(bold=True,color="FFFFFF")
         cell.fill=PatternFill("solid",fgColor="172554")
     for n in range(1,count+1):
         day=date(first.year,first.month,n).isoformat()
-        for row in tenant_report(company,day):
+        for row in company_detail(company,day):
             ws.append([day]+[csv_safe(v) if v is not None else "" for v in row])
     ws.freeze_panes="A2"
     ws.auto_filter.ref=ws.dimensions
-    for col,width in zip("ABCDEF",[15,20,30,25,24,24]):
+    for col,width in zip("ABCDEFGHIJK",[15,20,30,25,24,24,15,18,18,18,20]):
         ws.column_dimensions[col].width=width
     out=BytesIO()
     wb.save(out)
     out.seek(0)
     return send_file(out,as_attachment=True,download_name="attendance-"+month+".xlsx",mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+@app.get("/company/print")
+def company_print():
+    if not can_export_company(): abort(403)
+    company=session["company_id"]
+    month=request.args.get("month",today_sa().strftime("%Y-%m"))
+    try:
+        first=date.fromisoformat(month+"-01")
+        count=calendar.monthrange(first.year,first.month)[1]
+    except ValueError: abort(400)
+    name=query("SELECT name_ar FROM zig_companies WHERE id=?",(company,))
+    if not name: abort(403)
+    logos=query("SELECT png_base64 FROM zig_company_logos WHERE company_id=?",(company,))
+    totals={}
+    for n in range(1,count+1):
+        day=date(first.year,first.month,n).isoformat()
+        for pin,person,branch,a,b,hours,late,early,ot,status in company_detail(company,day):
+            key=(pin,person,branch)
+            v=totals.setdefault(key,[0,0,0,0,0])
+            if hours!="—":
+                h,m=map(int,hours.split(":"));v[0]+=h*60+m
+            for i,x in enumerate((late,early,ot),1):
+                if x!="—": v[i]+=int(x)
+            if status=="Missing punch": v[4]+=1
+    rows=[list(k)+["%d:%02d"%(v[0]//60,v[0]%60)]+v[1:] for k,v in totals.items()]
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>body{font:14px Arial,sans-serif;color:#172554;padding:24px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccd5e0;padding:8px;text-align:right}th{background:#eef2f7}img{max-width:140px;max-height:70px}tr{break-inside:avoid}@page{size:A4 landscape;margin:12mm}@media print{button,a{display:none}body{padding:0}thead{display:table-header-group}}</style><header>{% if logo %}<img src="data:image/png;base64,{{logo}}" alt="Logo">{% endif %}<h1>{{name}}</h1><h2>ملخص الحضور الشهري — {{month}}</h2></header><button onclick="window.print()">طباعة / حفظ PDF</button>{{report|safe}}<p>المدة بين أول وآخر بصمة؛ الإضافي تقديري وليس اعتماداً للرواتب. الأرقام غير المتاحة لا تدخل في المجاميع.</p></html>""",name=name[0][0],month=month,logo=logos[0][0] if logos else "",report=table(["الرقم","الموظف","الفرع","إجمالي المدة","التأخير (د)","المبكر (د)","الإضافي (د)","البصمات الناقصة"],rows))
 
 @app.post("/company/logout")
 def company_logout():

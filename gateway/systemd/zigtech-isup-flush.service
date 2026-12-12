@@ -1,0 +1,19 @@
+[Unit]
+Description=ZIGTech ISUP queued attendance delivery
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=zigtech
+Group=zigtech
+WorkingDirectory=/opt/zigtech
+EnvironmentFile=/etc/zigtech/isup.env
+ExecStart=/opt/zigtech/.venv/bin/python /opt/zigtech/gateway/isup_bridge.py flush
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/zigtech
+TimeoutStartSec=120

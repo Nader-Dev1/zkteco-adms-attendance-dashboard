@@ -130,6 +130,7 @@ def init_db():
         (SELECT COUNT(*) FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch WHERE b.company_id=NEW.company))))
         BEGIN SELECT RAISE(ABORT,'Registration quota or subscription'); END""")
     query("CREATE TABLE IF NOT EXISTS zig_gateway_keys (sn TEXT PRIMARY KEY, token_hash TEXT NOT NULL)")
+    query("CREATE TABLE IF NOT EXISTS zig_audit (id TEXT PRIMARY KEY, company TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, ts TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_admin (id INTEGER PRIMARY KEY, password_hash TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_login_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
 
@@ -142,7 +143,7 @@ def protect_routes():
     secret = os.getenv("ZIGTECH_ADMIN_PASSWORD","")
     device_request = request.path.startswith("/iclock/")
     gateway_request = request.path in ("/api/gateway/events","/api/gateway/roster")
-    tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx","/company/manage","/company/print")
+    tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx","/company/manage","/company/print","/company/audit")
     if tenant_request:
         if request.method == "POST" and (not session.get("csrf") or not hmac.compare_digest(str(session["csrf"]),str(request.form.get("csrf","")))): abort(403)
     elif gateway_request:
@@ -217,6 +218,17 @@ def no_cache(response):
     response.headers["X-Content-Type-Options"]="nosniff"
     response.headers["X-Frame-Options"]="DENY"
     return response
+
+def device_status(seen,now=None):
+    if not seen or seen=="—" or seen=="لم يتصل": return "Never connected"
+    try:
+        current=now or datetime.now(ZoneInfo("Asia/Riyadh")).replace(tzinfo=None)
+        age=(current-datetime.fromisoformat(seen)).total_seconds()
+        return "Online" if 0<=age<=300 else "Offline"
+    except (ValueError,TypeError): return "Unknown"
+
+def audit_event(company,action,target):
+    query("INSERT INTO zig_audit VALUES (?,?,?,?,?,?)",(secrets.token_hex(16),company,session.get("company_user","admin"),action,target,datetime.now(ZoneInfo("Asia/Riyadh")).isoformat(timespec="seconds")))
 
 def heartbeat(sn):
     query("INSERT INTO terminals(sn,last_seen) VALUES (?,?) ON CONFLICT(sn) DO UPDATE SET last_seen=excluded.last_seen WHERE terminals.last_seen < excluded.last_seen",
@@ -299,7 +311,7 @@ def gateway_events():
 
 @app.route("/api/devices")
 def devices():
-    return jsonify([{"serial":sn,"last_seen":seen} for sn,seen in query("SELECT sn,last_seen FROM terminals ORDER BY sn")])
+    return jsonify([{"serial":sn,"last_seen":seen,"status":device_status(seen)} for sn,seen in query("SELECT sn,last_seen FROM terminals ORDER BY sn")])
 
 def records(day, company=None):
     date.fromisoformat(day)
@@ -747,8 +759,9 @@ def dashboard():
         headers=["الموظف","من","إلى","النوع"];rows=query("SELECT pin,starts,ends,kind FROM zig_leaves ORDER BY starts DESC")
     elif page=="devices":
         fields=[("sn","Serial Number","text",[]),("name","اسم الجهاز","text",[]),("branch","الفرع","select",branches),("protocol","Protocol / البروتوكول","select",["ADMS","ISUP","ISAPI"]),("ip","IP Address","text",[]),("port","Port","number",[])]
-        headers=["السيريال","الاسم","الفرع","البروتوكول","IP Address","Port","آخر اتصال (الرياض)"]
+        headers=["السيريال","الاسم","الفرع","البروتوكول","IP Address","Port","آخر اتصال (الرياض)","الحالة"]
         rows=query("SELECT d.sn,d.name,d.branch,COALESCE(p.protocol,'ADMS'),COALESCE(n.ip,''),COALESCE(n.port,''),COALESCE(t.last_seen,'لم يتصل') FROM zig_devices d LEFT JOIN terminals t ON d.sn=t.sn LEFT JOIN zig_device_network n ON d.sn=n.sn LEFT JOIN zig_device_protocol p ON d.sn=p.sn")
+        rows=[list(d)+[device_status(d[-1])] for d in rows]
         body=panel('<a class="btn secondary" href="/admin/gateway-keys">مفاتيح اتصال الأجهزة</a>')+panel("Hikvision ISUP / ISAPI: واجهة استقبال البوابة متاحة؛ يلزم تشغيل واختبار موصل الجهاز الخارجي. ADMS: استخدم عنوان الاستضافة والمنفذ 443 إذا كان الجهاز يدعم HTTPS. التسجيل متاح بدون حد ترخيص برمجي؛ استقبال البيانات في وضع الاختبار فقط حتى اعتماد مصادقة الأجهزة.")
     elif page=="transactions":
         branch_filter=request.args.get("branch","")
@@ -876,7 +889,7 @@ def company_portal():
     if not name: abort(403)
     rows=company_detail(company,day)
     devices=query("""SELECT d.sn,d.name,b.display_name,COALESCE(t.last_seen,'—') FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch LEFT JOIN terminals t ON t.sn=d.sn WHERE b.company_id=?""",(company,))
-    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>{{name}}</h1><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></header><section class="panel"><form method="get" class="fields"><input type="date" name="date" value="{{day}}"><button>عرض</button>{% if export_allowed %}<a class="btn secondary" href="/company/export?date={{day}}">CSV</a>{% endif %}</form>{% if export_allowed %}<form method="get" action="/company/monthly.xlsx" class="fields"><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><button>Excel شهري</button><button formaction="/company/print">طباعة / PDF</button></form>{% endif %}{% if export_allowed %}<a class="btn secondary" href="/company/manage">إدارة الموظفين والأجهزة</a>{% endif %}<h2>الحضور والانصراف</h2>{{report|safe}}</section><section class="panel"><h2>الأجهزة</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,export_allowed=can_export_company(),report=table(COMPANY_REPORT_HEADERS,rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال"],devices))
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>{{name}}</h1><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></header><section class="panel"><form method="get" class="fields"><input type="date" name="date" value="{{day}}"><button>عرض</button>{% if export_allowed %}<a class="btn secondary" href="/company/export?date={{day}}">CSV</a>{% endif %}</form>{% if export_allowed %}<form method="get" action="/company/monthly.xlsx" class="fields"><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><button>Excel شهري</button><button formaction="/company/print">طباعة / PDF</button></form>{% endif %}{% if export_allowed %}<a class="btn secondary" href="/company/manage">إدارة الموظفين والأجهزة</a> <a class="btn outline" href="/company/audit">سجل النشاط</a>{% endif %}<h2>الحضور والانصراف</h2>{{report|safe}}</section><section class="panel"><h2>الأجهزة</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,export_allowed=can_export_company(),report=table(COMPANY_REPORT_HEADERS,rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال","الحالة"],[list(d)+[device_status(d[-1])] for d in devices]))
 
 @app.route("/company/manage",methods=["GET","POST"])
 def tenant_manage():
@@ -927,6 +940,7 @@ def tenant_manage():
             abort(400)
         except (sqlite3.IntegrityError,RuntimeError):
             return Response("Registration rejected or storage unavailable; check subscription limits.",409)
+        audit_event(company,kind,ident)
         return redirect("/company/manage")
     branches=query("SELECT branch,display_name FROM zig_branch_company WHERE company_id=? ORDER BY display_name",(company,))
     staff=query("""SELECT s.pin,s.name,s.department,b.display_name FROM staff s
@@ -934,6 +948,12 @@ def tenant_manage():
     scoped=query("SELECT s.pin,s.name,s.department,b.display_name FROM zig_scoped_staff s JOIN zig_branch_company b ON b.branch=s.branch AND b.company_id=s.company WHERE s.company=? ORDER BY s.pin",(company,))
     devices=query("""SELECT d.sn,d.name,b.display_name FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch WHERE b.company_id=? ORDER BY d.sn""",(company,))
     return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>إدارة الموظفين والأجهزة</h1><a class="btn secondary" href="/company">رجوع</a></header><p>يمكن إضافة سجلات جديدة وتعديل الأسماء والأقسام. نقل الفروع من الإدارة الرئيسية.</p><section class="panel"><h2>إضافة موظف أو جهاز</h2>{% for kind,title in [('scoped_employee','موظف'),('new_device','جهاز')] %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="{{kind}}"><label>رقم {{title}} / Serial<input name="identifier" required></label><label>الاسم<input name="name" required></label><label>الفرع<select name="branch" required>{% for key,label in branches %}<option value="{{key}}">{{label}}</option>{% endfor %}</select></label>{% if kind=='scoped_employee' %}<label>القسم<input name="department"></label>{% else %}<label>البروتوكول<select name="protocol"><option>ADMS</option><option>ISAPI</option><option>ISUP</option></select></label>{% endif %}<button>إضافة {{title}}</button></form>{% endfor %}</section><section class="panel"><h2>الموظفون (أرقام مستقلة لكل شركة)</h2>{% for pin,name,department,branch in scoped %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="scoped_edit"><input type="hidden" name="identifier" value="{{pin}}"><label>{{pin}} / {{branch}}<input name="name" value="{{name}}" required></label><label>القسم<input name="department" value="{{department}}"></label><button>حفظ</button></form>{% endfor %}<h2>الموظفون السابقون</h2>{% for pin,name,department,branch in staff %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="employee"><input type="hidden" name="identifier" value="{{pin}}"><label>{{pin}} / {{branch}}<input name="name" value="{{name}}" required></label><label>القسم<input name="department" value="{{department}}"></label><button>حفظ</button></form>{% else %}<p>لا يوجد موظفون</p>{% endfor %}</section><section class="panel"><h2>الأجهزة</h2>{% for sn,name,branch in devices %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="device"><input type="hidden" name="identifier" value="{{sn}}"><label>{{sn}} / {{branch}}<input name="name" value="{{name}}" required></label><button>حفظ</button></form>{% else %}<p>لا توجد أجهزة</p>{% endfor %}</section></main></html>""",style=STYLE,token=csrf(),staff=staff,devices=devices,branches=branches,scoped=scoped)
+
+@app.get("/company/audit")
+def company_audit():
+    if not can_export_company(): abort(403)
+    rows=query("SELECT ts,actor,action,target FROM zig_audit WHERE company=? ORDER BY ts DESC LIMIT 500",(session["company_id"],))
+    return render_template_string("""<!doctype html><html dir="rtl" lang="ar"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>{{style|safe}}</style><main><h1>سجل النشاط</h1><a href="/company">رجوع</a>{{report|safe}}</main></html>""",style=STYLE,report=table(["التوقيت","المستخدم","العملية","الرقم"],rows))
 
 @app.get("/company/export")
 def company_export():

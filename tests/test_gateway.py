@@ -36,6 +36,21 @@ class GatewayTests(unittest.TestCase):
     def test_unknown_device(self):
         self.payload["serial"]="unknown"
         self.assertEqual(self.client.post("/api/gateway/events",json=self.payload,headers=self.headers).status_code,403)
+    def test_device_key_and_roster(self):
+        import hashlib
+        token="b"*48
+        service.query("INSERT INTO zig_gateway_keys VALUES (?,?)",("H1",hashlib.sha256(token.encode()).hexdigest()))
+        service.query("INSERT INTO staff VALUES (?,?,?)",("E1","Employee One",""))
+        service.query("INSERT INTO staff VALUES (?,?,?)",("E2","Other Employee",""))
+        service.query("INSERT INTO zig_assignments VALUES (?,?,?)",("E2","B2",""))
+        service.query("INSERT INTO zig_devices VALUES (?,?,?)",("H2","Other","B2"))
+        service.query("INSERT INTO zig_device_protocol VALUES (?,?)",("H2","ISAPI"))
+        service.query("INSERT INTO zig_gateway_keys VALUES (?,?)",("H2",hashlib.sha256(("c"*48).encode()).hexdigest()))
+        headers={"Authorization":"Bearer "+token}
+        self.assertEqual(self.client.post("/api/gateway/events",json=self.payload,headers=self.headers).status_code,403)
+        self.assertEqual(self.client.post("/api/gateway/events",json=self.payload,headers=headers).status_code,200)
+        self.assertEqual(self.client.get("/api/gateway/roster?serial=H1",headers=headers).json["employees"],[{"employee_id":"E1","name":"Employee One"}])
+        self.assertEqual(self.client.get("/api/gateway/roster?serial=H2",headers=headers).status_code,403)
     def test_naive_timestamp(self):
         self.payload["events"][0]["timestamp"]="2026-12-12T06:00:00"
         self.assertEqual(self.client.post("/api/gateway/events",json=self.payload,headers=self.headers).status_code,400)

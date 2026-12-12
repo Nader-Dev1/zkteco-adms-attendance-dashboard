@@ -75,6 +75,8 @@ def init_db():
     query("CREATE TABLE IF NOT EXISTS zig_devices (sn TEXT PRIMARY KEY, name TEXT NOT NULL, branch TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_device_protocol (sn TEXT PRIMARY KEY, protocol TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_company_users (username TEXT PRIMARY KEY, company_id TEXT NOT NULL, password_hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)")
+    query("CREATE TABLE IF NOT EXISTS zig_company_roles (username TEXT PRIMARY KEY, role TEXT NOT NULL)")
+    query("CREATE TABLE IF NOT EXISTS zig_company_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_admin (id INTEGER PRIMARY KEY, password_hash TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_login_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
 
@@ -87,7 +89,7 @@ def protect_routes():
     secret = os.getenv("ZIGTECH_ADMIN_PASSWORD","")
     device_request = request.path.startswith("/iclock/")
     gateway_request = request.path == "/api/gateway/events"
-    tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export")
+    tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx")
     if tenant_request:
         if request.method == "POST" and (not session.get("csrf") or not hmac.compare_digest(str(session["csrf"]),str(request.form.get("csrf","")))): abort(403)
     elif gateway_request:
@@ -674,6 +676,8 @@ def company_users():
             company=value("company",64)
             password=value("password",256,False)
             action=value("action",16)
+            role=value("role",16,False) or "viewer"
+            if role not in ("viewer","manager"): raise ValueError("Invalid role")
             if username=="admin": raise ValueError("Reserved username")
             if action=="disable":
                 query("UPDATE zig_company_users SET active=0 WHERE username=? AND company_id=?",(username,company))
@@ -683,22 +687,21 @@ def company_users():
                 existing=query("SELECT company_id FROM zig_company_users WHERE username=?",(username,))
                 if existing and existing[0][0]!=company: raise ValueError("Username already belongs to another company")
                 query("INSERT INTO zig_company_users(username,company_id,password_hash,active) VALUES (?,?,?,1) ON CONFLICT(username) DO UPDATE SET password_hash=excluded.password_hash,active=1 WHERE zig_company_users.company_id=excluded.company_id",(username,company,generate_password_hash(password)))
+                query("INSERT INTO zig_company_roles(username,role) VALUES (?,?) ON CONFLICT(username) DO UPDATE SET role=excluded.role",(username,role))
             else: abort(400)
             flash("تم الحفظ")
         except ValueError as exc: flash(str(exc))
         return redirect("/admin/company-users")
-    form=render_template_string("""<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><label>Username<input name="username" required></label><label>Company<select name="company" required>{% for id,name in companies %}<option value="{{id}}">{{name}}</option>{% endfor %}</select></label><label>Password (12+)<input type="password" name="password"></label><button name="action" value="save">حفظ</button><button name="action" value="disable">تعطيل</button></form>""",token=csrf(),companies=query("SELECT id,name_ar FROM zig_companies"))
-    return shell("companies",panel(form)+panel(table(["Username","Company","Active"],query("SELECT username,company_id,active FROM zig_company_users ORDER BY username"))))
+    form=render_template_string("""<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><label>Username<input name="username" required></label><label>Company<select name="company" required>{% for id,name in companies %}<option value="{{id}}">{{name}}</option>{% endfor %}</select></label><label>Role<select name="role"><option value="viewer">Viewer</option><option value="manager">Manager / Export</option></select></label><label>Password (12+)<input type="password" name="password"></label><button name="action" value="save">حفظ</button><button name="action" value="disable">تعطيل</button></form>""",token=csrf(),companies=query("SELECT id,name_ar FROM zig_companies"))
+    return shell("companies",panel(form)+panel(table(["Username","Company","Active","Role"],query("SELECT u.username,u.company_id,u.active,COALESCE(r.role,'viewer') FROM zig_company_users u LEFT JOIN zig_company_roles r ON r.username=u.username ORDER BY u.username"))))
 
 @app.route("/company/login",methods=["GET","POST"])
 def company_login():
     error=""
     if request.method=="POST":
         bucket=int(time.time())//900
-        # Shared global throttle, independent of the administrator login buckets.
-        bucket=-bucket
-        query("DELETE FROM zig_login_attempts WHERE bucket<0 AND bucket>?",(bucket+2,))
-        count=query("INSERT INTO zig_login_attempts(bucket,count) VALUES (?,1) ON CONFLICT(bucket) DO UPDATE SET count=count+1 RETURNING count",(bucket,))
+        query("DELETE FROM zig_company_attempts WHERE bucket<?",(bucket-2,))
+        count=query("INSERT INTO zig_company_attempts(bucket,count) VALUES (?,1) ON CONFLICT(bucket) DO UPDATE SET count=count+1 RETURNING count",(bucket,))
         if int(count[0][0])>30: abort(429)
         username=request.form.get("username","").strip().lower()[:64]
         users=query("SELECT company_id,password_hash FROM zig_company_users WHERE username=? AND active=1",(username,))
@@ -722,6 +725,9 @@ def tenant_report(company,day):
         AND EXISTS (SELECT 1 FROM zig_devices d JOIN zig_branch_company db ON db.branch=d.branch WHERE d.sn=p.sn AND db.company_id=b.company_id AND d.branch=a.branch)
       GROUP BY s.pin,s.name,b.display_name ORDER BY s.pin""",(company,day+" 00:00:00",day+" 23:59:59~"))
 
+def can_export_company():
+    return bool(query("SELECT 1 FROM zig_company_roles WHERE username=? AND role='manager'",(session.get("company_user",""),)))
+
 @app.get("/company")
 def company_portal():
     company=session["company_id"]
@@ -732,10 +738,11 @@ def company_portal():
     if not name: abort(403)
     rows=tenant_report(company,day)
     devices=query("""SELECT d.sn,d.name,b.display_name,COALESCE(t.last_seen,'—') FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch LEFT JOIN terminals t ON t.sn=d.sn WHERE b.company_id=?""",(company,))
-    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>{{name}}</h1><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></header><section class="panel"><form method="get" class="fields"><input type="date" name="date" value="{{day}}"><button>عرض</button><a class="btn secondary" href="/company/export?date={{day}}">CSV</a></form><h2>الحضور والانصراف</h2>{{report|safe}}</section><section class="panel"><h2>الأجهزة</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,report=table(["ID","الاسم","الفرع","أول بصمة","آخر بصمة"],rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال"],devices))
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>{{name}}</h1><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></header><section class="panel"><form method="get" class="fields"><input type="date" name="date" value="{{day}}"><button>عرض</button>{% if export_allowed %}<a class="btn secondary" href="/company/export?date={{day}}">CSV</a>{% endif %}</form>{% if export_allowed %}<form method="get" action="/company/monthly.xlsx" class="fields"><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><button>Excel شهري</button></form>{% endif %}<h2>الحضور والانصراف</h2>{{report|safe}}</section><section class="panel"><h2>الأجهزة</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,export_allowed=can_export_company(),report=table(["ID","الاسم","الفرع","أول بصمة","آخر بصمة"],rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال"],devices))
 
 @app.get("/company/export")
 def company_export():
+    if not can_export_company(): abort(403)
     day=request.args.get("date",today_sa().isoformat())
     try: date.fromisoformat(day)
     except ValueError: abort(400)
@@ -745,6 +752,39 @@ def company_export():
     for row in tenant_report(session["company_id"],day):
         writer.writerow([csv_safe(v if v is not None else "") for v in row])
     return Response(out.getvalue(),mimetype="text/csv",headers={"Content-Disposition":'attachment; filename="company-attendance.csv"'})
+
+@app.get("/company/monthly.xlsx")
+def company_monthly():
+    if not can_export_company(): abort(403)
+    from flask import send_file
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    month=request.args.get("month",today_sa().strftime("%Y-%m"))
+    try:
+        first=date.fromisoformat(month+"-01")
+        count=calendar.monthrange(first.year,first.month)[1]
+    except ValueError: abort(400)
+    company=session["company_id"]
+    wb=Workbook()
+    ws=wb.active
+    ws.title="Attendance"
+    ws.sheet_view.rightToLeft=True
+    ws.append(["التاريخ","رقم الموظف","الاسم","الفرع","أول بصمة","آخر بصمة"])
+    for cell in ws[1]:
+        cell.font=Font(bold=True,color="FFFFFF")
+        cell.fill=PatternFill("solid",fgColor="172554")
+    for n in range(1,count+1):
+        day=date(first.year,first.month,n).isoformat()
+        for row in tenant_report(company,day):
+            ws.append([day]+[csv_safe(v) if v is not None else "" for v in row])
+    ws.freeze_panes="A2"
+    ws.auto_filter.ref=ws.dimensions
+    for col,width in zip("ABCDEF",[15,20,30,25,24,24]):
+        ws.column_dimensions[col].width=width
+    out=BytesIO()
+    wb.save(out)
+    out.seek(0)
+    return send_file(out,as_attachment=True,download_name="attendance-"+month+".xlsx",mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 @app.post("/company/logout")
 def company_logout():

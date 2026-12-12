@@ -77,6 +77,10 @@ def init_db():
     query("CREATE TABLE IF NOT EXISTS zig_company_users (username TEXT PRIMARY KEY, company_id TEXT NOT NULL, password_hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)")
     query("CREATE TABLE IF NOT EXISTS zig_company_roles (username TEXT PRIMARY KEY, role TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_company_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
+    query("""CREATE TABLE IF NOT EXISTS zig_scoped_staff (
+        company TEXT NOT NULL, pin TEXT NOT NULL, branch TEXT NOT NULL,
+        name TEXT NOT NULL, department TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY(company,pin))""")
     query("""CREATE TABLE IF NOT EXISTS zig_registration_requests (
         id TEXT PRIMARY KEY, company TEXT NOT NULL, branch TEXT NOT NULL,
         kind TEXT NOT NULL, ident TEXT NOT NULL, name TEXT NOT NULL,
@@ -238,7 +242,10 @@ def gateway_events():
             dt = datetime.fromisoformat(stamp.replace("Z","+00:00"))
             if dt.tzinfo is None: abort(400)
             ts = dt.astimezone(ZoneInfo("Asia/Riyadh")).strftime("%Y-%m-%d %H:%M:%S")
-            if not query("SELECT 1 FROM zig_assignments WHERE pin=? AND branch=?", (pin,device[0][1])): abort(400)
+            if not query("""SELECT 1 FROM zig_assignments WHERE pin=? AND branch=?
+                UNION ALL SELECT 1 FROM zig_scoped_staff s JOIN zig_branch_company b
+                ON b.branch=s.branch AND b.company_id=s.company WHERE s.pin=? AND s.branch=?""",
+                (pin,device[0][1],pin,device[0][1])): abort(400)
             rows.append((sn,pin,ts,"","HIKVISION"))
     except (ValueError,OverflowError):
         abort(400)
@@ -746,12 +753,12 @@ def company_login():
 
 def tenant_report(company,day):
     # Scope employee assignment AND source terminal independently to tenant.
-    return query("""SELECT s.pin,s.name,b.display_name,MIN(p.ts),MAX(p.ts)
-      FROM staff s JOIN zig_assignments a ON a.pin=s.pin
-      JOIN zig_branch_company b ON b.branch=a.branch AND b.company_id=?
+    return query("""WITH employees AS (SELECT s.pin,s.name,a.branch FROM staff s JOIN zig_assignments a ON a.pin=s.pin JOIN zig_branch_company b ON b.branch=a.branch WHERE b.company_id=? UNION ALL SELECT pin,name,branch FROM zig_scoped_staff WHERE company=?) SELECT s.pin,s.name,b.display_name,MIN(p.ts),MAX(p.ts)
+      FROM employees s
+      JOIN zig_branch_company b ON b.branch=s.branch AND b.company_id=?
       LEFT JOIN punches p ON p.pin=s.pin AND p.ts>=? AND p.ts<?
-        AND EXISTS (SELECT 1 FROM zig_devices d JOIN zig_branch_company db ON db.branch=d.branch WHERE d.sn=p.sn AND db.company_id=b.company_id AND d.branch=a.branch)
-      GROUP BY s.pin,s.name,b.display_name ORDER BY s.pin""",(company,day+" 00:00:00",day+" 23:59:59~"))
+        AND EXISTS (SELECT 1 FROM zig_devices d JOIN zig_branch_company db ON db.branch=d.branch WHERE d.sn=p.sn AND db.company_id=b.company_id AND d.branch=s.branch)
+      GROUP BY s.pin,s.name,b.display_name ORDER BY s.pin""",(company,company,company,day+" 00:00:00",day+" 23:59:59~"))
 
 def can_export_company():
     return bool(query("SELECT 1 FROM zig_company_roles WHERE username=? AND role='manager'",(session.get("company_user",""),)))
@@ -779,7 +786,20 @@ def tenant_manage():
             # New records and branch reassignment remain Super Admin operations.
             ident=value("identifier",100)
             name=value("name",120)
-            if kind in ("new_employee","new_device"):
+            if kind=="scoped_employee":
+                branch=value("branch",120)
+                department=value("department",120,False)
+                if len(ident)>64: abort(400)
+                result=query("""INSERT INTO zig_scoped_staff(company,pin,branch,name,department)
+                    SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM zig_branch_company WHERE branch=? AND company_id=?)
+                    AND NOT EXISTS (SELECT 1 FROM zig_assignments a JOIN zig_branch_company b ON b.branch=a.branch WHERE a.pin=? AND b.company_id=?)
+                    ON CONFLICT(company,pin) DO NOTHING RETURNING pin""",
+                    (company,ident,branch,name,department,branch,company,ident,company))
+                if not result: abort(409)
+            elif kind=="scoped_edit":
+                department=value("department",120,False)
+                query("UPDATE zig_scoped_staff SET name=?,department=? WHERE company=? AND pin=?",(name,department,company,ident))
+            elif kind in ("new_employee","new_device"):
                 branch=value("branch",120)
                 department=value("department",120,False) if kind=="new_employee" else ""
                 protocol=value("protocol",16) if kind=="new_device" else ""
@@ -805,8 +825,9 @@ def tenant_manage():
     branches=query("SELECT branch,display_name FROM zig_branch_company WHERE company_id=? ORDER BY display_name",(company,))
     staff=query("""SELECT s.pin,s.name,s.department,b.display_name FROM staff s
       JOIN zig_assignments a ON a.pin=s.pin JOIN zig_branch_company b ON b.branch=a.branch WHERE b.company_id=? ORDER BY s.pin""",(company,))
+    scoped=query("SELECT s.pin,s.name,s.department,b.display_name FROM zig_scoped_staff s JOIN zig_branch_company b ON b.branch=s.branch AND b.company_id=s.company WHERE s.company=? ORDER BY s.pin",(company,))
     devices=query("""SELECT d.sn,d.name,b.display_name FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch WHERE b.company_id=? ORDER BY d.sn""",(company,))
-    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>إدارة الموظفين والأجهزة</h1><a class="btn secondary" href="/company">رجوع</a></header><p>يمكن إضافة سجلات جديدة وتعديل الأسماء والأقسام. نقل الفروع من الإدارة الرئيسية.</p><section class="panel"><h2>إضافة موظف أو جهاز</h2>{% for kind,title in [('new_employee','موظف'),('new_device','جهاز')] %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="{{kind}}"><label>رقم {{title}} / Serial<input name="identifier" required></label><label>الاسم<input name="name" required></label><label>الفرع<select name="branch" required>{% for key,label in branches %}<option value="{{key}}">{{label}}</option>{% endfor %}</select></label>{% if kind=='new_employee' %}<label>القسم<input name="department"></label>{% else %}<label>البروتوكول<select name="protocol"><option>ADMS</option><option>ISAPI</option><option>ISUP</option></select></label>{% endif %}<button>إضافة {{title}}</button></form>{% endfor %}</section><section class="panel"><h2>الموظفون</h2>{% for pin,name,department,branch in staff %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="employee"><input type="hidden" name="identifier" value="{{pin}}"><label>{{pin}} / {{branch}}<input name="name" value="{{name}}" required></label><label>القسم<input name="department" value="{{department}}"></label><button>حفظ</button></form>{% else %}<p>لا يوجد موظفون</p>{% endfor %}</section><section class="panel"><h2>الأجهزة</h2>{% for sn,name,branch in devices %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="device"><input type="hidden" name="identifier" value="{{sn}}"><label>{{sn}} / {{branch}}<input name="name" value="{{name}}" required></label><button>حفظ</button></form>{% else %}<p>لا توجد أجهزة</p>{% endfor %}</section></main></html>""",style=STYLE,token=csrf(),staff=staff,devices=devices,branches=branches)
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>إدارة الموظفين والأجهزة</h1><a class="btn secondary" href="/company">رجوع</a></header><p>يمكن إضافة سجلات جديدة وتعديل الأسماء والأقسام. نقل الفروع من الإدارة الرئيسية.</p><section class="panel"><h2>إضافة موظف أو جهاز</h2>{% for kind,title in [('scoped_employee','موظف'),('new_device','جهاز')] %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="{{kind}}"><label>رقم {{title}} / Serial<input name="identifier" required></label><label>الاسم<input name="name" required></label><label>الفرع<select name="branch" required>{% for key,label in branches %}<option value="{{key}}">{{label}}</option>{% endfor %}</select></label>{% if kind=='scoped_employee' %}<label>القسم<input name="department"></label>{% else %}<label>البروتوكول<select name="protocol"><option>ADMS</option><option>ISAPI</option><option>ISUP</option></select></label>{% endif %}<button>إضافة {{title}}</button></form>{% endfor %}</section><section class="panel"><h2>الموظفون (أرقام مستقلة لكل شركة)</h2>{% for pin,name,department,branch in scoped %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="scoped_edit"><input type="hidden" name="identifier" value="{{pin}}"><label>{{pin}} / {{branch}}<input name="name" value="{{name}}" required></label><label>القسم<input name="department" value="{{department}}"></label><button>حفظ</button></form>{% endfor %}<h2>الموظفون السابقون</h2>{% for pin,name,department,branch in staff %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="employee"><input type="hidden" name="identifier" value="{{pin}}"><label>{{pin}} / {{branch}}<input name="name" value="{{name}}" required></label><label>القسم<input name="department" value="{{department}}"></label><button>حفظ</button></form>{% else %}<p>لا يوجد موظفون</p>{% endfor %}</section><section class="panel"><h2>الأجهزة</h2>{% for sn,name,branch in devices %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="device"><input type="hidden" name="identifier" value="{{sn}}"><label>{{sn}} / {{branch}}<input name="name" value="{{name}}" required></label><button>حفظ</button></form>{% else %}<p>لا توجد أجهزة</p>{% endfor %}</section></main></html>""",style=STYLE,token=csrf(),staff=staff,devices=devices,branches=branches,scoped=scoped)
 
 @app.get("/company/export")
 def company_export():

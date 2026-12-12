@@ -74,6 +74,18 @@ class TenantTests(unittest.TestCase):
         self.assertEqual(service.query("SELECT protocol FROM zig_device_protocol WHERE sn='D2'"),[("ISAPI",)])
         self.assertEqual(register("new_device","DB","BA").status_code,409)
         self.assertEqual(register("new_device","D3","BB").status_code,409)
+    def test_company_scoped_duplicate_pin(self):
+        self.login()
+        with self.client.session_transaction() as sess:
+            token=sess["csrf"]
+        data={"csrf":token,"kind":"scoped_employee","identifier":"EB","branch":"BA","name":"Company A EB"}
+        self.assertEqual(self.client.post("/company/manage",data=data).status_code,302)
+        self.assertEqual(self.client.post("/company/manage",data=data).status_code,409)
+        service.query("INSERT INTO punches VALUES (?,?,?,?,?)",("DA","EB","2026-12-12 10:00:00","",""))
+        a=service.tenant_report("A","2026-12-12")
+        b=service.tenant_report("B","2026-12-12")
+        self.assertIn(("EB","Company A EB","BA","2026-12-12 10:00:00","2026-12-12 10:00:00"),a)
+        self.assertIn(("EB","Employee EB","BB","2026-12-12 09:00:00","2026-12-12 09:00:00"),b)
     def test_disabled_account(self):
         self.login()
         service.query("UPDATE zig_company_users SET active=0 WHERE username=?",("usera",))

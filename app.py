@@ -19,7 +19,7 @@ import calendar
 import os
 from io import StringIO
 from flask import Flask, request, jsonify, render_template_string, Response
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 
 app = Flask(__name__)
 app.secret_key = os.getenv("ZIGTECH_SESSION_SECRET") or hashlib.sha256(("zigtech-session:" + os.getenv("TURSO_AUTH_TOKEN", "") + ":" + os.getenv("ZIGTECH_ADMIN_PASSWORD", "")).encode()).hexdigest()
@@ -288,12 +288,15 @@ def records(day):
         FROM zig_scoped_staff s JOIN zig_branch_company b ON b.branch=s.branch AND b.company_id=s.company
     ), daily AS (
         SELECT e.pin,e.name,e.department,e.branch,e.shift,e.source,MIN(p.ts) first,MAX(p.ts) last
-        FROM employees e LEFT JOIN punches p ON p.pin=e.pin AND p.ts>=? AND p.ts<?
+        FROM employees e LEFT JOIN zig_shifts z ON z.name=e.shift
+        LEFT JOIN punches p ON p.pin=e.pin
+          AND p.ts>=CASE WHEN z.ends<z.starts THEN datetime(? || ' ' || z.starts,'-4 hours') ELSE ? END
+          AND p.ts<CASE WHEN z.ends<z.starts THEN datetime(? || ' ' || z.starts,'+20 hours') ELSE ? END
           AND EXISTS (SELECT 1 FROM zig_devices d WHERE d.sn=p.sn AND d.branch=e.branch AND e.branch<>'')
         GROUP BY e.pin,e.name,e.department,e.branch,e.shift,e.source
     )
-    SELECT pin,name,department,first,last,branch,shift,source FROM daily ORDER BY branch,pin""",(day+" 00:00:00",day+" 23:59:59~"))
-    return [{"pin":p,"name":n,"dept":d,"time_in":a[11:] if a else "--:--","time_out":b[11:] if b and b!=a else "--:--","status":"Present" if a else "Absent","branch":branch,"shift":shift,"source":source} for p,n,d,a,b,branch,shift,source in rows]
+    SELECT pin,name,department,first,last,branch,shift,source FROM daily ORDER BY branch,pin""",(day,day+" 00:00:00",day,day+" 23:59:59~"))
+    return [{"pin":p,"name":n,"dept":d,"time_in":a[11:] if a else "--:--","time_out":b[11:] if b and b!=a else "--:--","status":"Present" if a else "Absent","branch":branch,"shift":shift,"source":source,"first_ts":a,"last_ts":b if b!=a else None} for p,n,d,a,b,branch,shift,source in rows]
 
 @app.route("/api/report")
 def api_report():
@@ -429,26 +432,31 @@ def valid_choice(table,col,v):
     if v and not query("SELECT 1 FROM "+table+" WHERE "+col+"=?",(v,)):
         raise ValueError("الاختيار غير موجود")
 
+def shift_metrics(day, first, last, starts=None, ends=None):
+    result={"hours":"—","late":"—","early":"—","overtime":"—"}
+    a=datetime.fromisoformat(first) if first else None
+    b=datetime.fromisoformat(last) if last else None
+    if a and b and b>a:
+        minutes=int((b-a).total_seconds()//60)
+        result["hours"]="%d:%02d"%(minutes//60,minutes%60)
+    if starts and ends:
+        start=datetime.fromisoformat(day+" "+starts)
+        end=datetime.fromisoformat(day+" "+ends)
+        if end<start: end+=timedelta(days=1)
+        if a: result["late"]=str(max(0,int((a-start).total_seconds()//60)))
+        if a and b and b>a:
+            result["early"]=str(max(0,int((end-b).total_seconds()//60)))
+            result["overtime"]=str(max(0,int((b-max(end,a)).total_seconds()//60)))
+    return result
+
 def report_rows(day):
     rows=records(day)
-    assignments={p:(b,s) for p,b,s in query("SELECT pin,branch,shift FROM zig_assignments")}
     shifts={n:(a,b) for n,a,b in query("SELECT name,starts,ends FROM zig_shifts")}
     leaves={p for (p,) in query("SELECT DISTINCT pin FROM zig_leaves WHERE starts<=? AND ends>=?",(day,day))}
     for r in rows:
-        # Branch and shift are already scoped by records().
-        r["hours"]="—"
-        r["late"]="—"
-        a,b=r["time_in"],r["time_out"]
-        if a!="--:--" and b!="--:--":
-            secs=(datetime.strptime(b,"%H:%M:%S")-datetime.strptime(a,"%H:%M:%S")).total_seconds()
-            r["hours"]="%d:%02d"%(secs//3600,(secs%3600)//60)
-        if a!="--:--" and b=="--:--":
-            r["status"]="Missing punch"
-        if r["source"]=="legacy" and r["pin"] in leaves and r["status"]=="Absent":
-            r["status"]="Leave"
-        if a!="--:--" and r["shift"] in shifts:
-            start,_=shifts[r["shift"]]
-            r["late"]=str(max(0,int((datetime.strptime(a,"%H:%M:%S")-datetime.strptime(start,"%H:%M")).total_seconds()//60)))
+        r.update(shift_metrics(day,r["first_ts"],r["last_ts"],*shifts.get(r["shift"],(None,None))))
+        if r["first_ts"] and not r["last_ts"]: r["status"]="Missing punch"
+        if r["source"]=="legacy" and r["pin"] in leaves and r["status"]=="Absent": r["status"]="Leave"
     return rows
 
 FIELDS = """<form method="post" action="/manage/{{page}}" enctype="multipart/form-data" class="fields"><input type="hidden" name="csrf" value="{{token}}">
@@ -491,8 +499,8 @@ def manage(page):
             query("INSERT INTO zig_branch_company(branch,company_id,display_name) VALUES (?,?,?) ON CONFLICT(branch) DO UPDATE SET display_name=excluded.display_name",(key,company,name))
         elif page=="shifts":
             n,a,b=value("name"),value("starts",5),value("ends",5)
-            if datetime.strptime(b,"%H:%M")<=datetime.strptime(a,"%H:%M"):
-                raise ValueError("الشيفت الليلي غير مدعوم في هذه النسخة")
+            if datetime.strptime(b,"%H:%M")==datetime.strptime(a,"%H:%M"):
+                raise ValueError("بداية ونهاية الشيفت يجب أن تختلفا")
             query("INSERT INTO zig_shifts(name,starts,ends) VALUES (?,?,?) ON CONFLICT(name) DO UPDATE SET starts=excluded.starts,ends=excluded.ends",(n,a,b))
         elif page=="employees":
             p,n,d=value("pin",64),value("name"),value("department",120,False)
@@ -537,7 +545,7 @@ def enhanced_export():
     try: date.fromisoformat(day)
     except ValueError: abort(400)
     out=StringIO();out.write("\ufeff");w=csv.writer(out,delimiter=";")
-    keys=["pin","name","dept","branch","shift","time_in","time_out","hours","late","status"]
+    keys=["pin","name","dept","branch","shift","time_in","time_out","hours","late","early","overtime","status"]
     w.writerow(keys)
     for r in report_rows(day): w.writerow([csv_safe(r[k]) for k in keys])
     return Response(out.getvalue(),mimetype="text/csv",headers={"Content-Disposition":'attachment; filename="zigtech-daily.csv"'})
@@ -692,8 +700,8 @@ def dashboard():
         body+=panel(render_template_string("""<form method="get" class="fields"><input type="hidden" name="page" value="{{page}}"><label>تاريخ التقرير<input type="date" name="date" value="{{day}}"></label><label>الفرع<select name="branch"><option value="">جميع الفروع</option>{% for b in branches %}<option value="{{b}}" {% if b==branch_filter %}selected{% endif %}>{{b}}</option>{% endfor %}</select></label><button>عرض</button><a class="btn secondary" href="/reports/export?date={{day}}">تصدير يومي CSV</a><a class="btn outline" href="/api/export_month?month={{day[:7]}}">تصدير شهري CSV</a></form>""",page=page,day=day,branches=branches,branch_filter=branch_filter))
         if page=="reports":
             body+=panel(render_template_string("""<h2>التقرير الشهري المجمع / Monthly report</h2><form class="fields" method="get" action="/reports/monthly.xlsx"><label>الفرع<select required name="branch"><option value="">اختر الفرع</option>{% for b in branches %}<option value="{{b}}" {% if b==branch_filter %}selected{% endif %}>{{b}}</option>{% endfor %}</select></label><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><label>لغة التقرير<select name="lang"><option value="ar">العربية</option><option value="en">English</option></select></label><button>تصدير Excel (.xlsx)</button></form><small>يتم احتساب المدة بين أول وآخر بصمة من أجهزة الفرع. لا يتم افتراض الغياب في أيام الراحة غير المحددة.</small>""",branches=branches,branch_filter=branch_filter,day=day))
-        headers=["الرقم","الموظف","القسم","الفرع","الشيفت","أول بصمة","آخر بصمة","المدة","تأخير (دقيقة)","الحالة"]
-        keys=["pin","name","dept","branch","shift","time_in","time_out","hours","late","status"]
+        headers=["الرقم","الموظف","القسم","الفرع","الشيفت","أول بصمة","آخر بصمة","المدة","تأخير (دقيقة)","انصراف مبكر (دقيقة)","إضافي تقديري (دقيقة)","الحالة"]
+        keys=["pin","name","dept","branch","shift","time_in","time_out","hours","late","early","overtime","status"]
         rows=[[r[k] for k in keys] for r in report]
     elif page=="employees":
         fields=[("pin","رقم الموظف","text",[]),("name","الاسم","text",[]),("department","القسم","text",[]),("branch","الفرع","select",branches),("shift","الشيفت","select",shifts)]

@@ -155,7 +155,7 @@ def protect_routes():
     secret = os.getenv("ZIGTECH_ADMIN_PASSWORD","")
     device_request = request.path.startswith("/iclock/")
     gateway_request = request.path in ("/api/gateway/events","/api/gateway/roster")
-    tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx","/company/manage","/company/print","/company/audit","/company/mobile")
+    tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx","/company/manage","/company/print","/company/audit","/company/mobile","/company/alerts")
     mobile_request = request.path in ("/mobile/login","/mobile","/mobile/punch","/mobile/logout")
     if tenant_request or mobile_request:
         if request.method == "POST" and (not session.get("csrf") or not hmac.compare_digest(str(session["csrf"]),str(request.form.get("csrf","")))): abort(403)
@@ -910,7 +910,7 @@ def company_portal():
     if not name: abort(403)
     rows=company_detail(company,day)
     devices=query("""SELECT d.sn,d.name,b.display_name,COALESCE(t.last_seen,'—') FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch LEFT JOIN terminals t ON t.sn=d.sn WHERE b.company_id=?""",(company,))
-    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>{{name}}</h1><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></header><section class="panel"><form method="get" class="fields"><input type="date" name="date" value="{{day}}"><button>عرض</button>{% if export_allowed %}<a class="btn secondary" href="/company/export?date={{day}}">CSV</a>{% endif %}</form>{% if export_allowed %}<form method="get" action="/company/monthly.xlsx" class="fields"><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><button>Excel شهري</button><button formaction="/company/print">طباعة / PDF</button></form>{% endif %}{% if export_allowed %}<a class="btn secondary" href="/company/manage">إدارة الموظفين والأجهزة</a> <a class="btn outline" href="/company/audit">سجل النشاط</a> <a class="btn outline" href="/company/mobile">الحضور بالموبايل</a>{% endif %}<h2>الحضور والانصراف</h2>{{report|safe}}</section><section class="panel"><h2>الأجهزة</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,export_allowed=can_export_company(),report=table(COMPANY_REPORT_HEADERS,rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال","الحالة"],[list(d)+[device_status(d[-1])] for d in devices]))
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>{{name}}</h1><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></header><section class="panel"><form method="get" class="fields"><input type="date" name="date" value="{{day}}"><button>عرض</button>{% if export_allowed %}<a class="btn secondary" href="/company/export?date={{day}}">CSV</a>{% endif %}</form>{% if export_allowed %}<form method="get" action="/company/monthly.xlsx" class="fields"><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><button>Excel شهري</button><button formaction="/company/print">طباعة / PDF</button></form>{% endif %}{% if export_allowed %}<a class="btn secondary" href="/company/manage">إدارة الموظفين والأجهزة</a> <a class="btn outline" href="/company/audit">سجل النشاط</a> <a class="btn outline" href="/company/mobile">الحضور بالموبايل</a> <a class="btn outline" href="/company/alerts">مركز التنبيهات</a>{% endif %}<h2>الحضور والانصراف</h2>{{report|safe}}</section><section class="panel"><h2>الأجهزة</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,export_allowed=can_export_company(),report=table(COMPANY_REPORT_HEADERS,rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال","الحالة"],[list(d)+[device_status(d[-1])] for d in devices]))
 
 @app.route("/company/manage",methods=["GET","POST"])
 def tenant_manage():
@@ -1073,6 +1073,52 @@ def mobile_punch():
 def mobile_logout():
     session.clear()
     return redirect("/mobile/login")
+
+def attendance_alerts(day,rows,shifts,now):
+    alerts=[]
+    for r in rows:
+        if r["shift"] not in shifts: continue
+        starts,ends=shifts[r["shift"]]
+        start=datetime.fromisoformat(day+" "+starts)
+        end=datetime.fromisoformat(day+" "+ends)
+        if end<start: end+=timedelta(days=1)
+        target=r["pin"]+" / "+r["name"]
+        if r["status"]=="Leave": continue
+        if r["status"]=="Absent" and now>=end:
+            alerts.append(("غياب",target,r["branch"],"لا توجد حركة حضور"))
+        if r["status"]=="Missing punch" and now>=end+timedelta(hours=1):
+            alerts.append(("بصمة ناقصة",target,r["branch"],"راجع حركة الانصراف"))
+        if r["late"]!="—" and int(r["late"])>0:
+            alerts.append(("تأخير",target,r["branch"],r["late"]+" دقيقة"))
+    return alerts
+
+@app.get("/company/alerts")
+def company_alerts():
+    if not can_export_company(): abort(403)
+    company=session["company_id"]
+    day=request.args.get("date",today_sa().isoformat())
+    try:
+        parsed=date.fromisoformat(day)
+        if parsed>today_sa(): abort(400)
+    except ValueError: abort(400)
+    now=datetime.now(ZoneInfo("Asia/Riyadh")).replace(tzinfo=None)
+    shifts={n:(a,b) for n,a,b in query("SELECT name,starts,ends FROM zig_shifts")}
+    alerts=attendance_alerts(day,report_rows(day,company),shifts,now)
+    devices=query("""SELECT d.sn,d.name,b.display_name,t.last_seen FROM zig_devices d
+        JOIN zig_branch_company b ON b.branch=d.branch
+        LEFT JOIN terminals t ON t.sn=d.sn WHERE b.company_id=?""",(company,))
+    for sn,name,branch,seen in devices:
+        state=device_status(seen,now)
+        if state!="Online": alerts.append(("اتصال الجهاز",sn+" / "+name,branch,state))
+    subscription=query("SELECT plan,expires,active FROM zig_subscriptions WHERE company=?",(company,))
+    if subscription:
+        plan,expires,active=subscription[0]
+        if int(active)==0: alerts.append(("اشتراك",plan,"","الاشتراك موقوف"))
+        elif expires:
+            remaining=(date.fromisoformat(expires)-today_sa()).days
+            if remaining<0: alerts.append(("اشتراك",plan,"","الاشتراك منتهي"))
+            elif remaining<=14: alerts.append(("اشتراك",plan,"",str(remaining)+" يوم متبقٍ"))
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>{{style|safe}}</style><main><header><h1>مركز التنبيهات</h1><a class="btn secondary" href="/company">رجوع</a></header><section class="panel"><form method="get" class="fields"><label>تاريخ الحضور<input type="date" name="date" value="{{day}}" max="{{today}}"></label><button>عرض</button></form><p>تنبيهات الحضور للموظفين المعينين على شيفت فقط؛ حالة الأجهزة والاشتراك لحظية. لا يتم إرسال إشعارات خارجية.</p><h2>{{count}} تنبيه</h2>{{report|safe}}</section></main></html>""",style=STYLE,day=day,today=today_sa().isoformat(),count=len(alerts),report=table(["النوع","الموظف / الجهاز","الفرع","التفاصيل"],alerts))
 
 @app.get("/company/audit")
 def company_audit():

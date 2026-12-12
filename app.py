@@ -1,4 +1,5 @@
 import sqlite3
+import math
 import json
 import urllib.request
 import urllib.error
@@ -131,6 +132,17 @@ def init_db():
         BEGIN SELECT RAISE(ABORT,'Registration quota or subscription'); END""")
     query("CREATE TABLE IF NOT EXISTS zig_gateway_keys (sn TEXT PRIMARY KEY, token_hash TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_audit (id TEXT PRIMARY KEY, company TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, ts TEXT NOT NULL)")
+    query("""CREATE TABLE IF NOT EXISTS zig_mobile_accounts (
+        company TEXT NOT NULL,pin TEXT NOT NULL,password_hash TEXT NOT NULL,active INTEGER NOT NULL,
+        PRIMARY KEY(company,pin))""")
+    query("""CREATE TABLE IF NOT EXISTS zig_mobile_sites (
+        company TEXT NOT NULL,branch TEXT NOT NULL,lat TEXT NOT NULL,lon TEXT NOT NULL,radius INTEGER NOT NULL,
+        PRIMARY KEY(company,branch))""")
+    query("""CREATE TABLE IF NOT EXISTS zig_mobile_events (
+        id TEXT PRIMARY KEY,company TEXT NOT NULL,pin TEXT NOT NULL,branch TEXT NOT NULL,
+        ts TEXT NOT NULL,kind TEXT NOT NULL,distance INTEGER NOT NULL,accuracy INTEGER NOT NULL,
+        UNIQUE(company,pin,ts))""")
+    query("CREATE TABLE IF NOT EXISTS zig_mobile_attempts (bucket INTEGER PRIMARY KEY,count INTEGER NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_admin (id INTEGER PRIMARY KEY, password_hash TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_login_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
 
@@ -143,8 +155,9 @@ def protect_routes():
     secret = os.getenv("ZIGTECH_ADMIN_PASSWORD","")
     device_request = request.path.startswith("/iclock/")
     gateway_request = request.path in ("/api/gateway/events","/api/gateway/roster")
-    tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx","/company/manage","/company/print","/company/audit")
-    if tenant_request:
+    tenant_request = request.path in ("/company/login","/company","/company/logout","/company/export","/company/monthly.xlsx","/company/manage","/company/print","/company/audit","/company/mobile")
+    mobile_request = request.path in ("/mobile/login","/mobile","/mobile/punch","/mobile/logout")
+    if tenant_request or mobile_request:
         if request.method == "POST" and (not session.get("csrf") or not hmac.compare_digest(str(session["csrf"]),str(request.form.get("csrf","")))): abort(403)
     elif gateway_request:
         authorization=request.headers.get("Authorization","")
@@ -201,6 +214,12 @@ def protect_routes():
             abort(403)
         protocol = query("SELECT protocol FROM zig_device_protocol WHERE sn=?", (request.args["SN"],))
         if protocol and protocol[0][0] != "ADMS": abort(403)
+    elif mobile_request:
+        if request.path!="/mobile/login":
+            row=query("SELECT password_hash FROM zig_mobile_accounts WHERE company=? AND pin=? AND active=1",(session.get("mobile_company",""),session.get("mobile_pin","")))
+            if not row or session.get("mobile_version")!=hashlib.sha256(row[0][0].encode()).hexdigest():
+                session.clear()
+                return redirect("/mobile/login")
     elif tenant_request:
         if request.path != "/company/login":
             user = query("SELECT company_id,password_hash FROM zig_company_users WHERE username=? AND active=1",(session.get("company_user",""),))
@@ -889,7 +908,7 @@ def company_portal():
     if not name: abort(403)
     rows=company_detail(company,day)
     devices=query("""SELECT d.sn,d.name,b.display_name,COALESCE(t.last_seen,'—') FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch LEFT JOIN terminals t ON t.sn=d.sn WHERE b.company_id=?""",(company,))
-    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>{{name}}</h1><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></header><section class="panel"><form method="get" class="fields"><input type="date" name="date" value="{{day}}"><button>عرض</button>{% if export_allowed %}<a class="btn secondary" href="/company/export?date={{day}}">CSV</a>{% endif %}</form>{% if export_allowed %}<form method="get" action="/company/monthly.xlsx" class="fields"><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><button>Excel شهري</button><button formaction="/company/print">طباعة / PDF</button></form>{% endif %}{% if export_allowed %}<a class="btn secondary" href="/company/manage">إدارة الموظفين والأجهزة</a> <a class="btn outline" href="/company/audit">سجل النشاط</a>{% endif %}<h2>الحضور والانصراف</h2>{{report|safe}}</section><section class="panel"><h2>الأجهزة</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,export_allowed=can_export_company(),report=table(COMPANY_REPORT_HEADERS,rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال","الحالة"],[list(d)+[device_status(d[-1])] for d in devices]))
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>{{name}}</h1><form method="post" action="/company/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></header><section class="panel"><form method="get" class="fields"><input type="date" name="date" value="{{day}}"><button>عرض</button>{% if export_allowed %}<a class="btn secondary" href="/company/export?date={{day}}">CSV</a>{% endif %}</form>{% if export_allowed %}<form method="get" action="/company/monthly.xlsx" class="fields"><label>الشهر<input type="month" name="month" value="{{day[:7]}}" required></label><button>Excel شهري</button><button formaction="/company/print">طباعة / PDF</button></form>{% endif %}{% if export_allowed %}<a class="btn secondary" href="/company/manage">إدارة الموظفين والأجهزة</a> <a class="btn outline" href="/company/audit">سجل النشاط</a> <a class="btn outline" href="/company/mobile">الحضور بالموبايل</a>{% endif %}<h2>الحضور والانصراف</h2>{{report|safe}}</section><section class="panel"><h2>الأجهزة</h2>{{devices|safe}}</section></main></html>""",style=STYLE,name=name[0][0],token=csrf(),day=day,export_allowed=can_export_company(),report=table(COMPANY_REPORT_HEADERS,rows),devices=table(["Serial","الاسم","الفرع","آخر اتصال","الحالة"],[list(d)+[device_status(d[-1])] for d in devices]))
 
 @app.route("/company/manage",methods=["GET","POST"])
 def tenant_manage():
@@ -948,6 +967,105 @@ def tenant_manage():
     scoped=query("SELECT s.pin,s.name,s.department,b.display_name FROM zig_scoped_staff s JOIN zig_branch_company b ON b.branch=s.branch AND b.company_id=s.company WHERE s.company=? ORDER BY s.pin",(company,))
     devices=query("""SELECT d.sn,d.name,b.display_name FROM zig_devices d JOIN zig_branch_company b ON b.branch=d.branch WHERE b.company_id=? ORDER BY d.sn""",(company,))
     return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta name="viewport" content="width=device-width, initial-scale=1"><style>{{style|safe}}</style><main><header><h1>إدارة الموظفين والأجهزة</h1><a class="btn secondary" href="/company">رجوع</a></header><p>يمكن إضافة سجلات جديدة وتعديل الأسماء والأقسام. نقل الفروع من الإدارة الرئيسية.</p><section class="panel"><h2>إضافة موظف أو جهاز</h2>{% for kind,title in [('scoped_employee','موظف'),('new_device','جهاز')] %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="{{kind}}"><label>رقم {{title}} / Serial<input name="identifier" required></label><label>الاسم<input name="name" required></label><label>الفرع<select name="branch" required>{% for key,label in branches %}<option value="{{key}}">{{label}}</option>{% endfor %}</select></label>{% if kind=='scoped_employee' %}<label>القسم<input name="department"></label>{% else %}<label>البروتوكول<select name="protocol"><option>ADMS</option><option>ISAPI</option><option>ISUP</option></select></label>{% endif %}<button>إضافة {{title}}</button></form>{% endfor %}</section><section class="panel"><h2>الموظفون (أرقام مستقلة لكل شركة)</h2>{% for pin,name,department,branch in scoped %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="scoped_edit"><input type="hidden" name="identifier" value="{{pin}}"><label>{{pin}} / {{branch}}<input name="name" value="{{name}}" required></label><label>القسم<input name="department" value="{{department}}"></label><button>حفظ</button></form>{% endfor %}<h2>الموظفون السابقون</h2>{% for pin,name,department,branch in staff %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="employee"><input type="hidden" name="identifier" value="{{pin}}"><label>{{pin}} / {{branch}}<input name="name" value="{{name}}" required></label><label>القسم<input name="department" value="{{department}}"></label><button>حفظ</button></form>{% else %}<p>لا يوجد موظفون</p>{% endfor %}</section><section class="panel"><h2>الأجهزة</h2>{% for sn,name,branch in devices %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="device"><input type="hidden" name="identifier" value="{{sn}}"><label>{{sn}} / {{branch}}<input name="name" value="{{name}}" required></label><button>حفظ</button></form>{% else %}<p>لا توجد أجهزة</p>{% endfor %}</section></main></html>""",style=STYLE,token=csrf(),staff=staff,devices=devices,branches=branches,scoped=scoped)
+
+def mobile_employee(company,pin):
+    rows=query("""SELECT s.branch,s.name FROM zig_scoped_staff s JOIN zig_branch_company b ON b.branch=s.branch AND b.company_id=s.company WHERE s.company=? AND s.pin=?
+        UNION ALL SELECT a.branch,s.name FROM staff s JOIN zig_assignments a ON a.pin=s.pin JOIN zig_branch_company b ON b.branch=a.branch WHERE b.company_id=? AND s.pin=?""",(company,pin,company,pin))
+    return rows[0] if len(rows)==1 else None
+
+def coordinates(lat,lon):
+    a,b=float(lat),float(lon)
+    if not math.isfinite(a) or not math.isfinite(b) or not -90<=a<=90 or not -180<=b<=180: raise ValueError()
+    return a,b
+
+def distance_m(lat,lon,other_lat,other_lon):
+    a,b,c,d=map(math.radians,(lat,lon,other_lat,other_lon))
+    h=math.sin((c-a)/2)**2+math.cos(a)*math.cos(c)*math.sin((d-b)/2)**2
+    return 6371000*2*math.asin(math.sqrt(min(1,max(0,h))))
+
+@app.route("/company/mobile",methods=["GET","POST"])
+def mobile_settings():
+    if not can_export_company(): abort(403)
+    company=session["company_id"]
+    if request.method=="POST":
+        if not subscription_open(company): abort(403)
+        try:
+            kind=request.form.get("kind")
+            if kind=="site":
+                branch=value("branch",120)
+                if not query("SELECT 1 FROM zig_branch_company WHERE branch=? AND company_id=?",(branch,company)): abort(403)
+                lat,lon=coordinates(request.form.get("lat"),request.form.get("lon"))
+                radius=int(value("radius",5))
+                if not 25<=radius<=2000: raise ValueError()
+                query("INSERT INTO zig_mobile_sites VALUES (?,?,?,?,?) ON CONFLICT(company,branch) DO UPDATE SET lat=excluded.lat,lon=excluded.lon,radius=excluded.radius",(company,branch,str(lat),str(lon),radius))
+            elif kind in ("account","disable"):
+                pin=value("pin",64)
+                if not mobile_employee(company,pin): abort(403)
+                if kind=="disable":
+                    query("UPDATE zig_mobile_accounts SET active=0 WHERE company=? AND pin=?",(company,pin))
+                else:
+                    password=value("password",128)
+                    if len(password)<12: raise ValueError()
+                    query("INSERT INTO zig_mobile_accounts VALUES (?,?,?,1) ON CONFLICT(company,pin) DO UPDATE SET password_hash=excluded.password_hash,active=1",(company,pin,generate_password_hash(password)))
+            else: abort(400)
+        except (ValueError,TypeError): abort(400)
+        return redirect("/company/mobile")
+    branches=query("SELECT branch,display_name FROM zig_branch_company WHERE company_id=?",(company,))
+    sites=query("SELECT branch,lat,lon,radius FROM zig_mobile_sites WHERE company=?",(company,))
+    accounts=query("SELECT pin,active FROM zig_mobile_accounts WHERE company=?",(company,))
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>{{style|safe}}</style><main><h1>الحضور بالموبايل</h1><a href="/company">رجوع</a><section class="panel"><h2>موقع الفرع</h2><form class="fields" method="post"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="kind" value="site"><label>الفرع<select name="branch">{% for key,name in branches %}<option value="{{key}}">{{name}}</option>{% endfor %}</select></label><label>Latitude<input name="lat" required></label><label>Longitude<input name="lon" required></label><label>النطاق بالمتر<input name="radius" type="number" min="25" max="2000" value="100" required></label><button>حفظ</button></form>{{sites|safe}}</section><section class="panel"><h2>حساب الموظف</h2><form class="fields" method="post"><input type="hidden" name="csrf" value="{{token}}"><label>رقم الموظف<input name="pin" required></label><label>كلمة مرور جديدة (12 حرفاً فأكثر)<input type="password" name="password" minlength="12"></label><button name="kind" value="account">تفعيل / تغيير كلمة المرور</button><button name="kind" value="disable">إيقاف</button></form>{{accounts|safe}}<a href="/mobile/login">دخول الموظف</a></section></main></html>""",style=STYLE,token=csrf(),branches=branches,sites=table(["الفرع","Lat","Lon","النطاق"],sites),accounts=table(["الرقم","نشط"],accounts))
+
+@app.route("/mobile/login",methods=["GET","POST"])
+def mobile_login():
+    if request.method=="POST":
+        company=request.form.get("company","")[:64]
+        pin=request.form.get("pin","")[:64]
+        password=request.form.get("password","")[:128]
+        bucket=int(time.time())//300
+        attempts=query("INSERT INTO zig_mobile_attempts VALUES (?,1) ON CONFLICT(bucket) DO UPDATE SET count=count+1 RETURNING count",(bucket,))
+        if int(attempts[0][0])>100: abort(429)
+        row=query("SELECT password_hash FROM zig_mobile_accounts WHERE company=? AND pin=? AND active=1",(company,pin))
+        if not row or not check_password_hash(row[0][0],password) or not mobile_employee(company,pin): abort(403)
+        session.clear()
+        session.update(mobile_company=company,mobile_pin=pin,mobile_version=hashlib.sha256(row[0][0].encode()).hexdigest())
+        csrf()
+        return redirect("/mobile")
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>{{style|safe}}</style><main><section class="panel"><h1>ZIGTech | دخول الموظف</h1><form method="post" class="fields"><input type="hidden" name="csrf" value="{{token}}"><label>كود الشركة<input name="company" required></label><label>رقم الموظف<input name="pin" required></label><label>كلمة المرور<input name="password" type="password" required></label><button>دخول</button></form></section></main></html>""",style=STYLE,token=csrf())
+
+@app.get("/mobile")
+def mobile_home():
+    company,pin=session["mobile_company"],session["mobile_pin"]
+    employee=mobile_employee(company,pin)
+    if not employee: abort(403)
+    rows=query("SELECT ts,kind,distance FROM zig_mobile_events WHERE company=? AND pin=? ORDER BY ts DESC LIMIT 30",(company,pin))
+    return render_template_string("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>{{style|safe}}</style><main><section class="panel"><h1>مرحباً {{name}}</h1><p>سيُطلب موقعك عند الضغط فقط. لا يتم تتبعك في الخلفية.</p><form id="punch" method="post" action="/mobile/punch"><input type="hidden" name="csrf" value="{{token}}"><input type="hidden" name="lat"><input type="hidden" name="lon"><input type="hidden" name="accuracy"><input type="hidden" name="kind"><button type="button" onclick="locate('in')">حضور</button> <button type="button" onclick="locate('out')">انصراف</button></form><p id="message"></p></section><section class="panel">{{history|safe}}</section><form method="post" action="/mobile/logout"><input type="hidden" name="csrf" value="{{token}}"><button>خروج</button></form></main><script>function locate(kind){const f=document.getElementById('punch'),m=document.getElementById('message');if(!navigator.geolocation){m.textContent='الموقع غير متاح';return}m.textContent='جاري تحديد الموقع';navigator.geolocation.getCurrentPosition(p=>{f.elements.lat.value=p.coords.latitude;f.elements.lon.value=p.coords.longitude;f.elements.accuracy.value=p.coords.accuracy;f.elements.kind.value=kind;f.submit()},()=>{m.textContent='تعذر تحديد الموقع، تحقق من الأذونات'},{enableHighAccuracy:true,maximumAge:0,timeout:15000})}</script></html>""",style=STYLE,name=employee[1],token=csrf(),history=table(["التوقيت","الحركة","المسافة (م)"],rows))
+
+@app.post("/mobile/punch")
+def mobile_punch():
+    company,pin=session["mobile_company"],session["mobile_pin"]
+    if not subscription_open(company): abort(403)
+    employee=mobile_employee(company,pin)
+    if not employee: abort(403)
+    branch=employee[0]
+    sites=query("SELECT lat,lon,radius FROM zig_mobile_sites WHERE company=? AND branch=?",(company,branch))
+    if not sites: return Response("Branch location not configured",409)
+    try:
+        lat,lon=coordinates(request.form.get("lat"),request.form.get("lon"))
+        accuracy=float(request.form.get("accuracy"))
+        kind=request.form.get("kind")
+        if not math.isfinite(accuracy) or not 0<accuracy<=100 or kind not in ("in","out"): raise ValueError()
+    except (ValueError,TypeError): abort(400)
+    a,b,r=sites[0]
+    distance=distance_m(lat,lon,float(a),float(b))
+    if distance+accuracy>int(r): return Response("Outside permitted location or insufficient GPS accuracy",403)
+    ts=datetime.now(ZoneInfo("Asia/Riyadh")).strftime("%Y-%m-%d %H:%M:%S")
+    query("INSERT OR IGNORE INTO zig_mobile_events VALUES (?,?,?,?,?,?,?,?)",(secrets.token_hex(16),company,pin,branch,ts,kind,int(distance),int(accuracy)))
+    return redirect("/mobile")
+
+@app.post("/mobile/logout")
+def mobile_logout():
+    session.clear()
+    return redirect("/mobile/login")
 
 @app.get("/company/audit")
 def company_audit():

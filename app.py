@@ -193,7 +193,7 @@ def protect_routes():
             if not hmac.compare_digest(keys[0][0],hashlib.sha256(supplied.encode()).hexdigest()): abort(403)
         else:
             key=os.getenv("ZIGTECH_GATEWAY_TOKEN","")
-            if request.path=="/api/gateway/roster" or len(key)<32 or not hmac.compare_digest(supplied.encode(),key.encode()): abort(403)
+            if request.path=="/api/gateway/roster" or query("SELECT 1 FROM zig_device_protocol WHERE sn=? AND protocol='ADMS'",(sn,)) or len(key)<32 or not hmac.compare_digest(supplied.encode(),key.encode()): abort(403)
     elif device_request:
         allowed = {x.strip() for x in os.getenv("ZIGTECH_DEVICE_SERIALS","").split(",") if x.strip()}
         allowed.update(x[0] for x in query("SELECT sn FROM zig_devices"))
@@ -268,7 +268,7 @@ def get_request():
 @app.get("/api/gateway/roster")
 def gateway_roster():
     sn=request.args.get("serial","")
-    device=query("SELECT d.branch FROM zig_devices d JOIN zig_device_protocol p ON p.sn=d.sn WHERE d.sn=? AND p.protocol IN ('ISAPI','ISUP')",(sn,))
+    device=query("SELECT d.branch FROM zig_devices d JOIN zig_device_protocol p ON p.sn=d.sn WHERE d.sn=? AND p.protocol IN ('ISAPI','ISUP','ADMS')",(sn,))
     if not device: abort(403)
     branch=device[0][0]
     if not branch: abort(403)
@@ -285,7 +285,7 @@ def gateway_events():
     events = payload.get("events")
     if not isinstance(sn, str) or not 1 <= len(sn) <= 100 or not isinstance(events, list) or len(events) > 100: abort(400)
     device = query("SELECT p.protocol,d.branch FROM zig_devices d JOIN zig_device_protocol p ON p.sn=d.sn WHERE d.sn=?", (sn,))
-    if not device or device[0][0] not in ("ISUP","ISAPI"): abort(403)
+    if not device or device[0][0] not in ("ISUP","ISAPI","ADMS"): abort(403)
     rows = []
     try:
         for event in events:
@@ -300,7 +300,7 @@ def gateway_events():
                 UNION ALL SELECT 1 FROM zig_scoped_staff s JOIN zig_branch_company b
                 ON b.branch=s.branch AND b.company_id=s.company WHERE s.pin=? AND s.branch=?""",
                 (pin,device[0][1],pin,device[0][1])): abort(400)
-            rows.append((sn,pin,ts,"","HIKVISION"))
+            rows.append((sn,pin,ts,"","ZK_GATEWAY" if device[0][0]=="ADMS" else "HIKVISION"))
     except (ValueError,OverflowError):
         abort(400)
     for i in range(0,len(rows),50):
@@ -784,10 +784,10 @@ def gateway_keys():
     token=""
     if request.method=="POST":
         sn=value("serial",100)
-        if not query("SELECT 1 FROM zig_devices d JOIN zig_device_protocol p ON p.sn=d.sn WHERE d.sn=? AND p.protocol IN ('ISAPI','ISUP')",(sn,)): abort(400)
+        if not query("SELECT 1 FROM zig_devices d JOIN zig_device_protocol p ON p.sn=d.sn WHERE d.sn=? AND p.protocol IN ('ISAPI','ISUP','ADMS')",(sn,)): abort(400)
         token=secrets.token_urlsafe(48)
         query("INSERT INTO zig_gateway_keys VALUES (?,?) ON CONFLICT(sn) DO UPDATE SET token_hash=excluded.token_hash",(sn,hashlib.sha256(token.encode()).hexdigest()))
-    rows=query("SELECT d.sn,d.name,CASE WHEN k.sn IS NULL THEN 'Not set' ELSE 'Configured' END FROM zig_devices d JOIN zig_device_protocol p ON p.sn=d.sn LEFT JOIN zig_gateway_keys k ON k.sn=d.sn WHERE p.protocol IN ('ISAPI','ISUP')")
+    rows=query("SELECT d.sn,d.name,CASE WHEN k.sn IS NULL THEN 'Not set' ELSE 'Configured' END FROM zig_devices d JOIN zig_device_protocol p ON p.sn=d.sn LEFT JOIN zig_gateway_keys k ON k.sn=d.sn WHERE p.protocol IN ('ISAPI','ISUP','ADMS')")
     form=render_template_string("""{% if new_key %}<p>انسخ المفتاح الآن، لن يظهر مرة أخرى. إصدار مفتاح جديد يلغي السابق.</p><code>{{new_key}}</code>{% endif %}<form method="post" class="fields"><input type="hidden" name="csrf" value="{{csrf}}"><label>الجهاز<select name="serial" required>{% for sn,name,status in rows %}<option value="{{sn}}">{{name}} / {{sn}}</option>{% endfor %}</select></label><button>إصدار / تغيير المفتاح</button></form>""",new_key=token,csrf=csrf(),rows=rows)
     return shell("devices",panel(form)+panel(table(["Serial","Device","Key"],rows)))
 

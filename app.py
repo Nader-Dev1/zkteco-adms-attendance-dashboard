@@ -73,6 +73,7 @@ def init_db():
     query("CREATE TABLE IF NOT EXISTS zig_assignments (pin TEXT PRIMARY KEY, branch TEXT NOT NULL DEFAULT '', shift TEXT NOT NULL DEFAULT '')")
     query("CREATE TABLE IF NOT EXISTS zig_leaves (id TEXT PRIMARY KEY, pin TEXT NOT NULL, starts TEXT NOT NULL, ends TEXT NOT NULL, kind TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_devices (sn TEXT PRIMARY KEY, name TEXT NOT NULL, branch TEXT NOT NULL)")
+    query("CREATE TABLE IF NOT EXISTS zig_device_protocol (sn TEXT PRIMARY KEY, protocol TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_admin (id INTEGER PRIMARY KEY, password_hash TEXT NOT NULL)")
     query("CREATE TABLE IF NOT EXISTS zig_login_attempts (bucket INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
 
@@ -122,6 +123,8 @@ def protect_routes():
         allowed.update(x[0] for x in query("SELECT sn FROM zig_devices"))
         if request.args.get("SN","") not in allowed:
             abort(403)
+        protocol = query("SELECT protocol FROM zig_device_protocol WHERE sn=?", (request.args["SN"],))
+        if protocol and protocol[0][0] != "ADMS": abort(403)
     elif request.path != "/login":
         if session.get("version") != admin_version():
             session.clear()
@@ -394,12 +397,15 @@ def manage(page):
         elif page=="devices":
             s,n,b=value("sn",100),value("name"),value("branch",120,False)
             valid_choice("zig_branches","name",b)
+            protocol=value("protocol",16,False) or "ADMS"
+            if protocol not in ("ADMS","ISUP","ISAPI"): raise ValueError("Invalid protocol")
             ip=value("ip",45,False)
             if ip: ip=str(ipaddress.ip_address(ip))
             port=value("port",5,False) or "443"
             if not port.isdigit() or not 1<=int(port)<=65535: raise ValueError("Invalid port")
             query("INSERT INTO zig_devices(sn,name,branch) VALUES (?,?,?) ON CONFLICT(sn) DO UPDATE SET name=excluded.name,branch=excluded.branch",(s,n,b))
             query("INSERT INTO zig_device_network(sn,ip,port) VALUES (?,?,?) ON CONFLICT(sn) DO UPDATE SET ip=excluded.ip,port=excluded.port",(s,ip,port))
+            query("INSERT INTO zig_device_protocol(sn,protocol) VALUES (?,?) ON CONFLICT(sn) DO UPDATE SET protocol=excluded.protocol",(s,protocol))
         elif page=="settings":
             current=value("current",256)
             new=value("new",256)
@@ -597,10 +603,10 @@ def dashboard():
         fields=[("pin","رقم الموظف","select",[r[0] for r in query("SELECT pin FROM staff")]),("starts","من","date",[]),("ends","إلى","date",[]),("kind","نوع الإجازة","text",[])]
         headers=["الموظف","من","إلى","النوع"];rows=query("SELECT pin,starts,ends,kind FROM zig_leaves ORDER BY starts DESC")
     elif page=="devices":
-        fields=[("sn","Serial Number","text",[]),("name","اسم الجهاز","text",[]),("branch","الفرع","select",branches),("ip","IP Address","text",[]),("port","Port","number",[])]
-        headers=["السيريال","الاسم","الفرع","IP Address","Port","آخر اتصال (الرياض)"]
-        rows=query("SELECT zig_devices.sn,name,branch,COALESCE(last_seen,'لم يتصل') FROM zig_devices LEFT JOIN terminals ON zig_devices.sn=terminals.sn")
-        body=panel("ADMS: استخدم عنوان الاستضافة والمنفذ 443 إذا كان الجهاز يدعم HTTPS. التسجيل متاح بدون حد ترخيص برمجي؛ استقبال البيانات في وضع الاختبار فقط حتى اعتماد مصادقة الأجهزة.")
+        fields=[("sn","Serial Number","text",[]),("name","اسم الجهاز","text",[]),("branch","الفرع","select",branches),("protocol","Protocol / البروتوكول","select",["ADMS","ISUP","ISAPI"]),("ip","IP Address","text",[]),("port","Port","number",[])]
+        headers=["السيريال","الاسم","الفرع","البروتوكول","IP Address","Port","آخر اتصال (الرياض)"]
+        rows=query("SELECT d.sn,d.name,d.branch,COALESCE(p.protocol,'ADMS'),COALESCE(n.ip,''),COALESCE(n.port,''),COALESCE(t.last_seen,'لم يتصل') FROM zig_devices d LEFT JOIN terminals t ON d.sn=t.sn LEFT JOIN zig_device_network n ON d.sn=n.sn LEFT JOIN zig_device_protocol p ON d.sn=p.sn")
+        body=panel("Hikvision ISUP / ISAPI: تسجيل مبدئي فقط؛ يتطلب بوابة اتصال خارجية لم تنفذ بعد. ADMS: استخدم عنوان الاستضافة والمنفذ 443 إذا كان الجهاز يدعم HTTPS. التسجيل متاح بدون حد ترخيص برمجي؛ استقبال البيانات في وضع الاختبار فقط حتى اعتماد مصادقة الأجهزة.")
     elif page=="transactions":
         branch_filter=request.args.get("branch","")
         body=panel(render_template_string("""<form method="get" class="fields"><input type="hidden" name="page" value="transactions"><label>التاريخ<input type="date" name="date" value="{{day}}"></label><label>الفرع<select name="branch"><option value="">جميع الفروع</option>{% for b in branches %}<option value="{{b}}" {% if b==branch_filter %}selected{% endif %}>{{b}}</option>{% endfor %}</select></label><button>عرض الحركات</button></form><small>أحدث 1000 حركة في التاريخ المحدد</small>""",day=day,branches=branches,branch_filter=branch_filter))
